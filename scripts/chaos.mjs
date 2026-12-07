@@ -262,13 +262,16 @@ if (silentAlert) {
 
 await progress({ phase: 'replay' });
 const replay = await post(`${N8N}/webhook/kit-replay`, {});
-log(`replay: ${JSON.stringify(replay.body).slice(0, 200)}`);
+const replaySummary = Array.isArray(replay.body) ? replay.body[0] : replay.body;
+await progress({ replay_at: new Date().toISOString(), replay_count: replaySummary?.replayed ?? 0 });
+log(`replay: re-posted ${replaySummary?.replayed ?? 0} dead letters`);
 await sleep(2000);
 const afterReplay = await waitQuiet('after replay');
 await progress({ phase: 'digest' });
 const digest = await post(`${N8N}/webhook/kit-digest`, {});
-log(`digest: ${digest.body?.subject ?? JSON.stringify(digest.body).slice(0, 200)}`);
-await progress({ phase: 'done', dlq_open: afterReplay.dlqOpen, dlq_held: afterReplay.dlqHeld, replayed: afterReplay.replayed });
+const digestBody = Array.isArray(digest.body) ? digest.body[0] : digest.body;
+await progress({ digest_at: new Date().toISOString(), dlq_open: afterReplay.dlqOpen, dlq_held: afterReplay.dlqHeld, replayed: afterReplay.replayed });
+log(`digest: ${digestBody?.subject ?? JSON.stringify(digest.body).slice(0, 200)}`);
 
 // ---------------------------------------------------------------- score
 const dump = await (await fetch(`${STANDINS}/_dump`)).json();
@@ -371,8 +374,9 @@ const report = {
     seconds_to_alert: silentAlert && scheduleOffAt ? Math.round((Date.parse(silentAlert.Created) - scheduleOffAt) / 100) / 10 : null,
     alert_subject: silentAlert?.Subject ?? null,
   },
-  digest: { subject: digest.body?.subject ?? null, explanation: digest.body?.explanation ?? null, usage: digest.body?.usage ?? null },
+  digest: { subject: digestBody?.subject ?? null, explanation: digestBody?.explanation ?? null, usage: digestBody?.usage ?? null },
 };
+await progress({ phase: 'done', done_at: new Date().toISOString(), final: { typical: report.typical, kit: report.kit } });
 fs.mkdirSync(path.join(root, 'executions'), { recursive: true });
 const out = path.join(root, 'executions', ASSERT ? 'e2e-report.json' : 'chaos-report.json');
 fs.writeFileSync(out, JSON.stringify(report, null, 2) + '\n');

@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chaos run · n8n reliability kit</title>
+<style>
+  :root {
+    --bg: #101012; --panel: #17171a; --line: #26262b; --ink: #f2f2f0; --dim: #8b8b93; --faint: #5c5c64;
+    --bad: #ff6b5b; --good: #4fd18b; --warn: #f2b84b; --accent: #ec5c13;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.45 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; font-variant-numeric: tabular-nums; }
+  main { max-width: 1240px; margin: 0 auto; padding: 40px 32px 48px; }
+  header { display: flex; align-items: baseline; justify-content: space-between; gap: 24px; flex-wrap: wrap; }
+  h1 { margin: 0; font-size: 26px; font-weight: 600; letter-spacing: -0.01em; }
+  .sub { color: var(--dim); margin-top: 4px; }
+  .phase { color: var(--dim); font-size: 14px; text-align: right; }
+  .phase b { color: var(--ink); font-weight: 600; }
+  .bar { height: 4px; background: var(--line); border-radius: 2px; margin: 22px 0 28px; overflow: hidden; }
+  .bar i { display: block; height: 100%; width: 0; background: var(--ink); transition: width .4s ease; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 22px 24px 8px; }
+  .panel h2 { margin: 0 0 2px; font-size: 17px; font-weight: 600; }
+  .panel .how { color: var(--dim); font-size: 13px; margin-bottom: 14px; }
+  .row { display: flex; justify-content: space-between; align-items: baseline; padding: 11px 0; border-top: 1px solid var(--line); }
+  .row span { color: var(--dim); }
+  .row b { font-size: 30px; font-weight: 600; letter-spacing: -0.02em; transition: color .3s; }
+  .row b.bad { color: var(--bad); }
+  .row b.good { color: var(--good); }
+  .row b.warn { color: var(--warn); }
+  .row small { color: var(--faint); font-size: 13px; margin-left: 8px; font-weight: 400; letter-spacing: 0; }
+  .strip { display: grid; grid-template-columns: repeat(4, 1fr); gap: 20px; margin-top: 20px; }
+  .tile { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px 20px; }
+  .tile span { color: var(--dim); font-size: 13px; }
+  .tile b { display: block; font-size: 26px; font-weight: 600; margin-top: 2px; }
+  .events { margin-top: 20px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 20px; min-height: 64px; }
+  .events h3 { margin: 0 0 6px; font-size: 13px; font-weight: 500; color: var(--dim); }
+  .ev { display: flex; gap: 14px; padding: 4px 0; color: var(--ink); }
+  .ev time { color: var(--faint); width: 52px; flex: none; text-align: right; }
+  .ev.alert { color: var(--warn); }
+  footer { margin-top: 22px; color: var(--faint); font-size: 12px; }
+  @media (max-width: 760px) {
+    main { padding: 24px 16px; }
+    .grid { grid-template-columns: 1fr; }
+    .strip { grid-template-columns: 1fr 1fr; }
+    .row b { font-size: 24px; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <h1>Same traffic, two n8n flows</h1>
+      <div class="sub">Form submissions into a CRM, with provider retries, out-of-order deliveries, a flaky CRM and an outage.</div>
+    </div>
+    <div class="phase"><b id="phase">waiting</b><br><span id="clock">0 s</span> · <span id="sent">0</span> of <span id="total">0</span> deliveries</div>
+  </header>
+  <div class="bar"><i id="progress"></i></div>
+
+  <section class="grid">
+    <div class="panel">
+      <h2>Typical build</h2>
+      <div class="how">Webhook → create contact → create deal</div>
+      <div class="row"><span>Contacts in the CRM</span><b id="t-contacts">0</b></div>
+      <div class="row"><span>Duplicate contacts</span><b id="t-dup">0</b></div>
+      <div class="row"><span>Deals</span><b id="t-deals">0</b></div>
+      <div class="row"><span>Submissions lost</span><b id="t-lost">–</b></div>
+    </div>
+    <div class="panel">
+      <h2>With the kit</h2>
+      <div class="how">Intake key → checks → upsert contact → upsert deal → dead letters</div>
+      <div class="row"><span>Contacts in the CRM</span><b id="k-contacts">0</b></div>
+      <div class="row"><span>Duplicate contacts</span><b id="k-dup">0</b></div>
+      <div class="row"><span>Deals</span><b id="k-deals">0</b></div>
+      <div class="row"><span>Submissions lost</span><b id="k-lost">–</b></div>
+    </div>
+  </section>
+
+  <section class="strip">
+    <div class="tile"><span>Duplicates blocked by the key</span><b id="blocked">0</b></div>
+    <div class="tile"><span>Dead letters open</span><b id="dlq">0</b></div>
+    <div class="tile"><span>Held by the payment check</span><b id="held">0</b></div>
+    <div class="tile"><span>Replayed with their original key</span><b id="replayed">0</b></div>
+  </section>
+
+  <section class="events"><h3>What happened</h3><div id="events"></div></section>
+  <footer>Local run: n8n 3.4.4 in Docker, a HubSpot-shaped CRM stand-in, Mailpit for email. Counts come from the CRM stand-in and the kit's Data Tables.</footer>
+</main>
+<script>
+  const $ = (id) => document.getElementById(id);
+  const seen = new Set();
+  let started = null;
+  function event(key, at, text, cls) {
+    if (seen.has(key) || !at) return;
+    seen.add(key);
+    const s = started ? Math.max(0, Math.round((Date.parse(at) - started) / 1000)) : 0;
+    const el = document.createElement('div');
+    el.className = 'ev' + (cls ? ' ' + cls : '');
+    el.innerHTML = `<time>${s} s</time><div></div>`;
+    el.lastChild.textContent = text;
+    $('events').appendChild(el);
+  }
+  function set(id, v, tone) {
+    const el = $(id);
+    el.textContent = v;
+    el.className = tone || '';
+  }
+  async function tick() {
+    try {
+      const s = await (await fetch('/_stats')).json();
+      const p = s.progress || {};
+      const t = s.tenants.typical || {}, k = s.tenants.kit || {};
+      if (p.started_at) started = Date.parse(p.started_at);
+      $('phase').textContent = { traffic: 'sending traffic', settling: 'waiting for runs to finish', replay: 'replaying dead letters', digest: 'sending the digest', done: 'done' }[p.phase] || 'waiting';
+      $('clock').textContent = started ? Math.round(((p.phase === 'done' && p.done_at ? Date.parse(p.done_at) : Date.now()) - started) / 1000) + ' s' : '0 s';
+      $('sent').textContent = p.sent || 0;
+      $('total').textContent = p.total || 0;
+      $('progress').style.width = p.total ? (100 * (p.sent || 0)) / p.total + '%' : '0';
+      set('t-contacts', t.contacts || 0);
+      set('t-dup', t.duplicate_contacts || 0, t.duplicate_contacts ? 'bad' : '');
+      set('t-deals', t.deals || 0);
+      set('k-contacts', k.contacts || 0);
+      set('k-dup', k.duplicate_contacts || 0, 'good');
+      set('k-deals', k.deals || 0);
+      const f = p.final;
+      if (f) {
+        set('t-lost', f.typical.lost_submissions, f.typical.lost_submissions ? 'bad' : 'good');
+        set('k-lost', f.kit.lost_submissions, f.kit.lost_submissions ? 'bad' : 'good');
+        $('t-dup').innerHTML = `${f.typical.duplicate_contacts}<small>+${f.typical.duplicate_deals} duplicate deals</small>`;
+        $('t-dup').className = 'bad';
+      }
+      set('blocked', p.duplicates_blocked || 0);
+      set('dlq', p.dlq_open || 0, p.dlq_open ? 'warn' : '');
+      set('held', p.dlq_held || 0);
+      set('replayed', p.replayed || 0, p.replayed ? 'good' : '');
+      event('start', p.started_at, 'Traffic starts. 5% of CRM calls answer 500.');
+      event('off', p.schedule_off_at, 'The nightly sync is switched off. No error is raised.');
+      event('outage', p.outage_at, 'The CRM goes down (503) for 12 seconds.');
+      event('alert', p.silent_alert_at, 'Heartbeat monitor emails: "Nightly CRM sync hasn\'t run".', 'alert');
+      event('replay', p.replay_at, `Replay re-posts ${p.replay_count ?? ''} dead letters with their original keys.`);
+      event('digest', p.digest_at, 'Daily digest emailed.');
+    } catch {}
+  }
+  tick();
+  setInterval(tick, 500);
+</script>
+</body>
+</html>

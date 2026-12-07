@@ -1,0 +1,81 @@
+{
+  "run_at": "2026-12-07T01:10:49.464Z",
+  "seed": 7,
+  "traffic": {
+    "submissions": 200,
+    "people": 165,
+    "deliveries": 266,
+    "delivered_twice": 66,
+    "without_submission_id": 34,
+    "first_form_arrived_after_second": 14,
+    "payment_mismatches": 4,
+    "crm_fail_rate": 0.05,
+    "crm_outage_seconds": 12,
+    "crm_errors_served": {
+      "typical": 50,
+      "kit": 107
+    }
+  },
+  "typical": {
+    "contacts": 224,
+    "duplicate_contacts": 77,
+    "deals": 215,
+    "duplicate_deals": 44,
+    "lost_submissions": 27,
+    "wrong_amount_deals": 3,
+    "stale_contacts": 14,
+    "ack_ms_p50": 46,
+    "ack_ms_p95": 198,
+    "http": {
+      "200": 266
+    }
+  },
+  "kit": {
+    "before_replay": {
+      "contacts": 156,
+      "duplicate_contacts": 0,
+      "deals": 185,
+      "duplicate_deals": 0,
+      "lost_submissions": 11,
+      "wrong_amount_deals": 0,
+      "stale_contacts": 1
+    },
+    "contacts": 163,
+    "duplicate_contacts": 0,
+    "deals": 196,
+    "duplicate_deals": 0,
+    "lost_submissions": 0,
+    "wrong_amount_deals": 0,
+    "stale_contacts": 0,
+    "ack_ms_p50": 211,
+    "ack_ms_p95": 1000,
+    "http": {
+      "200": 66,
+      "202": 200
+    },
+    "duplicates_blocked": 66,
+    "retries": 71,
+    "dead_letters": 15,
+    "dead_letters_replayed": 11,
+    "held_for_a_person": 4,
+    "alert_emails": 3
+  },
+  "silent_schedule": {
+    "cadence_seconds": 20,
+    "grace_seconds": 10,
+    "monitor_every_seconds": 10,
+    "switched_off_at": "2026-12-07T01:11:04.503Z",
+    "alert_at": "2026-12-07T01:11:28.24Z",
+    "seconds_to_alert": 23.7,
+    "alert_subject": "[n8n] Example · Nightly CRM sync hasn't run"
+  },
+  "digest": {
+    "subject": "[n8n health] 277 deliveries, 66 duplicates blocked, 4 open dead letters, 1 silent schedule",
+    "explanation": "The \"Stop: invariant failed\" node caught a mismatch where amount_paid_cents came back as 99600 instead of the expected 89640, a difference of exactly 9960 cents. That gap looks like a tax or fee being added twice, or a discount being dropped, so check the amount calculation step that runs before this node first.",
+    "usage": {
+      "model": "claude-haiku-5-5",
+      "input_tokens": 184,
+      "output_tokens": 105
+    }
+  }
+}
