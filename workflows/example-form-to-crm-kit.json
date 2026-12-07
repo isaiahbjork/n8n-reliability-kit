@@ -342,13 +342,13 @@
       "type": "n8n-nodes-base.stickyNote",
       "typeVersion": 1,
       "position": [
-        280,
-        -380
+        1400,
+        -250
       ],
       "parameters": {
         "content": "## Form to CRM, with the kit\n1. **Intake**: claim the delivery's key; a repeat gets 200 with the first result and stops.\n2. **Ack fast** (202), then work: providers retry slow webhooks, which is where many duplicates come from.\n3. **Check** the amount paid before anything is written.\n4. **Upsert** the contact (email, then phone), then **upsert** the deal by the delivery key.\n5. **Mark done.** Any failure lands in *Kit · Dead letter* with the payload, ready to replay.",
         "width": 980,
-        "height": 200,
+        "height": 170,
         "color": 7
       }
     }

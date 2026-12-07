@@ -14,6 +14,7 @@
     "provision": "node scripts/provision.mjs",
     "chaos": "node scripts/chaos.mjs",
     "test:e2e": "node scripts/chaos.mjs --submissions 40 --no-outage --assert",
+    "race": "node scripts/claim-race.mjs",
     "export": "node scripts/export-executions.mjs"
   }
 }

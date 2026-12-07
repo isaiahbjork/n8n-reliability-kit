@@ -12,8 +12,8 @@ jobs:
       matrix:
         node: [20, 22]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: ${{ matrix.node }}
       - run: npm test
@@ -27,12 +27,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
       - name: Start n8n, Mailpit and the stand-ins
         run: PROVISION_ARGS=--fast bash scripts/up.sh
+      - name: Six parallel copies of one delivery, eight rounds
+        run: npm run race
       - name: Chaos run, 40 submissions
         run: npm run test:e2e
       - name: n8n log on failure

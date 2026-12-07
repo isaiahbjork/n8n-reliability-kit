@@ -83,12 +83,12 @@
       "typeVersion": 1,
       "position": [
         0,
-        -260
+        -190
       ],
       "parameters": {
         "content": "## Heartbeat\nCall this as the **last** node of every scheduled workflow, with `{ workflow: $workflow.name }`. It runs only if everything before it succeeded.",
         "width": 520,
-        "height": 160,
+        "height": 110,
         "color": 7
       }
     }

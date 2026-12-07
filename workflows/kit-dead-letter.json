@@ -434,12 +434,12 @@
       "typeVersion": 1,
       "position": [
         168,
-        -440.00000000000006
+        -260
       ],
       "parameters": {
         "content": "## Dead letters\nSet this as the **error workflow** of every workflow that uses the intake.\n\nThe Error Trigger knows which execution failed but not its input; the intake stored the input under that execution id. Together they are enough to replay the run with its original key.\n\nAt most one email per workflow and node every 15 minutes; the rest wait for the digest.",
         "width": 760,
-        "height": 260,
+        "height": 180,
         "color": 7
       }
     }

@@ -287,9 +287,9 @@ Call this first, right after the Webhook.
 **Claim**: Data Tables have no unique index, so every delivery inserts a row and reads back all rows for its key. The lowest live id wins; every reader sees the same order.
 
 Returns \`duplicate: true\` with the first delivery's status and result, or \`duplicate: false\` with a \`claim_id\` the caller marks done.`,
-      [1, -2.3],
+      [1, -1.45],
       720,
-      300,
+      200,
     ),
   ];
   const edges = [
@@ -434,9 +434,9 @@ return [{ json: { contact_id: String(existing.id), action, matched_by: d.matched
 Match on normalized email, then phone (E.164). An older event never overwrites a newer one; it can only fill blanks.
 
 Two deliveries for one **new** person can both miss in search, because CRM search lags. Only the first to claim the create makes the contact; the other uses its id.`,
-      [1, -2.1],
+      [1, -1.7],
       760,
-      240,
+      150,
     ),
   ];
   const edges = [
@@ -499,9 +499,9 @@ return [{ json: { label: d.label, status: res.status, body: res.body, attempts: 
       `## Guarded call
 1. **Invariants first.** Every check must hold before anything outside n8n changes; a failed check stops the run with both values, e.g. \`amount_paid_cents: expected 67230, got 74700\`.
 2. **Then the call**, retried only when it can succeed later (network, 408, 429, 5xx) with exponential backoff, jitter and Retry-After.`,
-      [0.6, -2],
+      [0.6, -1.15],
       620,
-      220,
+      150,
     ),
   ];
   const edges = [
@@ -586,9 +586,9 @@ Set this as the **error workflow** of every workflow that uses the intake.
 The Error Trigger knows which execution failed but not its input; the intake stored the input under that execution id. Together they are enough to replay the run with its original key.
 
 At most one email per workflow and node every 15 minutes; the rest wait for the digest.`,
-      [0.6, -2.2],
+      [0.6, -1.3],
       760,
-      260,
+      180,
     ),
   ];
   const edges = [
@@ -672,9 +672,9 @@ return [{ json: { replayed: sent.length, sent } }];`,
     sticky(
       `## Replay
 Re-posts each stored payload to the webhook it first came in on, with its original key in \`Idempotency-Key\`. The intake treats the failed claim as dead, so the replay runs; if the first run did get through after all, the duplicate check stops it. A replay can't create a second record.`,
-      [0.6, -1.9],
+      [0.6, -1.1],
       700,
-      200,
+      140,
     ),
   ];
   const edges = [
@@ -701,9 +701,9 @@ function heartbeat() {
     sticky(
       `## Heartbeat
 Call this as the **last** node of every scheduled workflow, with \`{ workflow: $workflow.name }\`. It runs only if everything before it succeeded.`,
-      [0, -1.3],
+      [0, -0.95],
       520,
-      160,
+      110,
     ),
   ];
   return workflow(WF.heartbeat, nodes, [['When called by another workflow', 'Record success']], SUB_SETTINGS);
@@ -877,9 +877,9 @@ function naive() {
 Webhook → create contact → create deal. The way most first versions look, in n8n or as a Zap. No key, no lookup, no retries, no error workflow.
 
 It gets the same traffic as the kit in \`npm run chaos\`.`,
-      [0, -1.5],
+      [0, -1.05],
       560,
-      200,
+      130,
     ),
   ];
   return workflow(WF.naive, nodes, [
@@ -972,9 +972,9 @@ return [{ json: { result: JSON.stringify({
 3. **Check** the amount paid before anything is written.
 4. **Upsert** the contact (email, then phone), then **upsert** the deal by the delivery key.
 5. **Mark done.** Any failure lands in *Kit · Dead letter* with the payload, ready to replay.`,
-      [1, -1.9],
+      [5, -1.25],
       980,
-      200,
+      170,
     ),
   ];
   const edges = [
@@ -1011,9 +1011,9 @@ function nightly() {
     sticky(
       `## A scheduled workflow with a heartbeat
 Stands in for any nightly sync. The last node records a success; *Kit · Heartbeat monitor* alerts if it goes quiet, including when the workflow is switched off and no error is ever raised.`,
-      [0, -1.6],
+      [0, -1.05],
       640,
-      200,
+      130,
     ),
   ];
   return workflow(WF.nightly, nodes, [

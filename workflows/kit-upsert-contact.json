@@ -556,12 +556,12 @@
       "typeVersion": 1,
       "position": [
         280,
-        -420
+        -340
       ],
       "parameters": {
         "content": "## Upsert, never blind create\nMatch on normalized email, then phone (E.164). An older event never overwrites a newer one; it can only fill blanks.\n\nTwo deliveries for one **new** person can both miss in search, because CRM search lags. Only the first to claim the create makes the contact; the other uses its id.",
         "width": 760,
-        "height": 240,
+        "height": 150,
         "color": 7
       }
     }

@@ -276,12 +276,12 @@
       "typeVersion": 1,
       "position": [
         280,
-        -459.99999999999994
+        -290
       ],
       "parameters": {
         "content": "## Idempotent intake\nCall this first, right after the Webhook.\n\n**Key**: the provider's event id, else an `Idempotency-Key` header, else a SHA-256 of the normalized payload.\n\n**Claim**: Data Tables have no unique index, so every delivery inserts a row and reads back all rows for its key. The lowest live id wins; every reader sees the same order.\n\nReturns `duplicate: true` with the first delivery's status and result, or `duplicate: false` with a `claim_id` the caller marks done.",
         "width": 720,
-        "height": 300,
+        "height": 200,
         "color": 7
       }
     }

@@ -182,12 +182,12 @@
       "typeVersion": 1,
       "position": [
         168,
-        -380
+        -220.00000000000003
       ],
       "parameters": {
         "content": "## Replay\nRe-posts each stored payload to the webhook it first came in on, with its original key in `Idempotency-Key`. The intake treats the failed claim as dead, so the replay runs; if the first run did get through after all, the duplicate check stops it. A replay can't create a second record.",
         "width": 700,
-        "height": 200,
+        "height": 140,
         "color": 7
       }
     }

@@ -7,7 +7,9 @@
 # backing off holds a task-runner slot while it waits. With n8n's default of 10 slots, a CRM outage
 # queued new deliveries' intake behind those waits (ack p95 8 s); with 32 it was 1.2 s.
 #
-#   npm run up                    # or: ENV_FILE=/path/to/.env npm run up
+#   npm run up                    # production schedules
+#   npm run up -- --fast          # the chaos run's schedules (needed for npm run chaos)
+#   ENV_FILE=/path/to/.env npm run up
 #
 # ENV_FILE (default: ./.env if it exists) is handed to the n8n container with --env-file, so an
 # ANTHROPIC_API_KEY in it reaches n8n without passing through this shell. Without one, the digest
@@ -63,7 +65,7 @@ for _ in $(seq 1 90); do
   printf '.'; sleep 1
 done
 echo
-[ "${SKIP_PROVISION:-}" = 1 ] || N8N_PORT=$N8N_PORT node scripts/provision.mjs ${PROVISION_ARGS:-}
+[ "${SKIP_PROVISION:-}" = 1 ] || N8N_PORT=$N8N_PORT node scripts/provision.mjs ${@+"$@"} ${PROVISION_ARGS:-}
 echo "n8n      http://localhost:$N8N_PORT"
 echo "mailpit  http://localhost:$MAILPIT_PORT"
 echo "crm      http://localhost:$STANDINS_PORT"

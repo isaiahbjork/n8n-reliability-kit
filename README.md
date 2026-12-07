@@ -1,0 +1,120 @@
+# n8n-reliability-kit
+
+Importable n8n sub-workflows that stop duplicate records and silent failures: an idempotent webhook intake, a contact upsert, a guarded call with backoff, a dead-letter queue with replay, and a heartbeat monitor.
+
+<p align="center"><img src="docs/chaos.gif" width="900" alt="The chaos run console. The same 266 webhook deliveries go into two n8n flows. The typical build's duplicate contacts climb to 83 while the kit's stay at 0; the CRM goes down for 12 seconds, the kit's dead letters reach 15 and are replayed; at the end the typical build has lost 30 submissions and the kit none."></p>
+
+**Same traffic into two n8n flows** (200 form submissions as 266 deliveries: 66 sent twice, 14 people whose older form arrived after their newer one, a CRM that fails 5% of calls and goes down for 12 seconds):
+
+| | Typical build | With the kit |
+|---|---|---|
+| Duplicate contacts | 83 | **0** |
+| Duplicate deals | 51 | **0** |
+| Submissions lost | 30 | **0** (15 waited in dead letters, then replayed) |
+| Deals with the wrong amount | 4 | **0** (4 held for a person) |
+| Contacts showing an older form's data | 15 | **0** |
+| Alert for a switched-off schedule | none | **23.8 s** after it was switched off (20 s cadence, 10 s grace) |
+
+A real run on n8n 3.4.4 in Docker, recorded in [`executions/`](executions): 281 kit executions with per-node timings, and the [report](executions/chaos-report.json) the table comes from. **[Watch the 50-second run](https://isaiahbjork.github.io/n8n-reliability-kit/)** · [Make and Zapier equivalents](make-zapier.md)
+
+## Quickstart
+
+Docker and Node 20 or later. No API key needed.
+
+```sh
+git clone https://github.com/isaiahbjork/n8n-reliability-kit && cd n8n-reliability-kit
+npm run up -- --fast    # n8n 3.4.4 and Mailpit in Docker, the CRM stand-in, then loads the kit
+npm run chaos           # the run above, about 2.5 minutes; watch it at http://localhost:45710
+```
+
+Then open n8n at http://localhost:45678 (owner login in `.env.example`), the alert and digest emails at http://localhost:45725, and `npm run export` to write your own `executions/executions.json`. `npm test` runs the unit tests; `npm run down` stops everything.
+
+`--fast` sets the schedules the chaos run needs (the "nightly" sync every 20 s, the monitor every 10 s). Without it the workflows load with production schedules: sync at 02:00, monitor every 15 minutes, digest at 08:00.
+
+## What's in it
+
+| Sub-workflow | What it does |
+|---|---|
+| **Kit · Idempotent intake** | Derives a key (the provider's event id, else an `Idempotency-Key` header, else a SHA-256 of the normalized payload) and claims it. A repeat delivery gets `200` with the first run's status and result and does nothing else. |
+| **Kit · Upsert contact** | Finds the contact by normalized email, then by phone in E.164, and updates it, or creates it once. An older event never overwrites a newer one. |
+| **Kit · Guarded call** | Checks invariants before anything is written (`amount_paid_cents: expected 67230, got 74700` stops the run), then makes the call with exponential backoff that honours `Retry-After`. |
+| **Kit · Dead letter** | The error workflow. Stores the failed run's workflow, node, error, key and payload, and sends one alert email per node per 15 minutes. **Kit · Replay** re-posts stored payloads with their original keys. |
+| **Kit · Heartbeat** + **monitor** | The last node of each scheduled workflow records a success; the monitor alerts when one is overdue ("Nightly CRM sync hasn't succeeded since 02:00 UTC"). **Kit · Daily digest** emails runs, duplicates blocked, retries and open dead letters, and with an API key, two lines from Claude on the most common failure. |
+
+State lives in three n8n Data Tables (`kit_keys`, `kit_dead_letters`, `kit_schedules`). The examples in `workflows/example-*.json` show the kit wired into a form-to-CRM flow and a nightly sync, next to the typical build it is measured against.
+
+## How it works
+
+```mermaid
+flowchart LR
+  F["Form or provider<br/>webhook"] --> W["Webhook"]
+  W --> I["Kit · Idempotent intake<br/>claim the key"]
+  I -->|"seen before"| D200["200 + first result"]
+  I -->|"new"| A["202 Accepted"]
+  A --> C["Kit · Guarded call<br/>amount paid checks"]
+  C --> U["Kit · Upsert contact"]
+  U --> G["Kit · Guarded call<br/>upsert deal by key"]
+  G --> M["mark the key done"]
+  C & U & G -. "fails" .-> DL["Kit · Dead letter<br/>payload + key, one email"]
+  DL --> R["Kit · Replay"] -->|"same key"| W
+  S["Scheduled workflow"] --> H["Kit · Heartbeat"]
+  MON["Kit · Heartbeat monitor"] -->|"overdue"| E["alert email"]
+```
+
+The logic that matters is in plain JavaScript in [`lib/`](lib): key derivation, the claim, contact matching, backoff, invariants, heartbeat and digest. [`scripts/build-workflows.mjs`](scripts/build-workflows.mjs) inlines those files into the Code nodes and writes `workflows/*.json`, so n8n runs the same code the unit tests import. CI rebuilds the JSON and fails if it differs from what is committed.
+
+## Why it's built this way
+
+- **Claim by insert, then read.** Data Tables have no unique index, so "insert if absent" isn't available. Each delivery inserts a row and reads back every row for its key; SQLite gives ids in insert order, so all readers agree that the lowest live id wins. `npm run race` sends six copies of one delivery at once, eight rounds: one is accepted each time (CI runs it too).
+- **Answer after the claim, not before.** Providers retry webhooks that answer slowly, which is where many duplicates start. The claim costs two Data Table calls, so the kit answered in 212 ms at the median and 1.2 s at p95, outage included, and a duplicate still gets the first run's result.
+- **Failed claims are dead, held claims are not.** After a crash, the provider's own retry or a replay runs again. A delivery stopped by a check stays held, so retries of it don't fail the same check over and over.
+- **Upsert by email, then phone, with event time.** People retype their email in other cases and their phone in other formats. Out-of-order retries are real: an older form may only fill empty fields. Two new deliveries for one person can both miss in CRM search, which lags a few seconds behind writes (HubSpot's does); a second claim makes only one of them create.
+- **Retries in code, not n8n's "Retry on fail".** n8n's setting retries every error, including a 400 that will never succeed, 2 to 5 times at a fixed wait of at most 5 s. The kit retries only network errors, 408, 429 and 5xx, backs off exponentially with jitter, honours `Retry-After`, and counts every retry for the digest.
+- **Money in integer cents, compared exactly.** A failed check records both values and writes nothing.
+- **Replay re-posts the payload** instead of using n8n's "retry execution", so a replay goes through the intake like any delivery and cannot double-create.
+- **Heartbeats, because a switched-off workflow raises nothing.** Only an absence can be detected, so the last node records success and a separate monitor compares it with the cadence.
+- **One alert per node per 15 minutes.** An outage produced 19 dead letters and 3 emails; the rest is in the digest.
+- **Quiet sub-workflows.** They keep failed runs but not successful ones; the parent execution already shows each call's time and output, and a busy webhook would otherwise write five execution records per delivery.
+- **More task-runner slots.** A Code node that is backing off holds one of n8n's 10 default runner slots. During the outage that queued new deliveries behind the waits (ack p95 8 s); `scripts/up.sh` sets `N8N_RUNNERS_MAX_CONCURRENCY=32`.
+
+## Use it in your own n8n
+
+1. Load the kit: `N8N_URL=https://your-n8n N8N_OWNER_EMAIL=… N8N_OWNER_PASSWORD=… node scripts/provision.mjs`, or import `workflows/kit-*.json` by hand, create the tables in [`workflows/tables.json`](workflows/tables.json), and pick each sub-workflow once in the Execute Workflow nodes.
+2. In each webhook workflow: set the Webhook to answer from a Respond to Webhook node, pass `{ body, headers, webhook, execution_id: $execution.id, scope, key: { eventIdPath } }` to **Kit · Idempotent intake**, and answer by its `duplicate` field. Mark the claim done at the end (see the example).
+3. Set **Kit · Dead letter** as each workflow's error workflow.
+4. End each scheduled workflow with **Kit · Heartbeat** and add its cadence to `kit_schedules`.
+
+Settings are environment variables on the n8n container: `KIT_CRM_BASE` and `KIT_CRM_TOKEN` (a HubSpot private-app token in production), `KIT_ALERT_TO`, `KIT_ALERT_FROM`, `KIT_SELF_BASE` (where Replay posts), and optionally `ANTHROPIC_API_KEY`. Tokens are read from the environment by name, so they never appear in execution data.
+
+## What runs for real, and what is a stand-in
+
+Real: n8n 3.4.4 and every node in `workflows/`, the Data Tables, retries, the error workflow, replay, the heartbeat monitor, SMTP to Mailpit, and the Claude call in the digest (`claude-haiku-5-5`, under $0.001 for the recorded run). See [RECORDED_RUN.md](RECORDED_RUN.md).
+
+| Service | Stand-in | To go live |
+|---|---|---|
+| CRM | `standins/server.mjs`: a HubSpot-shaped CRM with the v3 contacts, deals, search and batch-upsert endpoints, search that lags 1 s, failure injection. Like Pipedrive or Close, and unlike HubSpot, it accepts two contacts with one email. | `KIT_CRM_BASE=https://api.hubapi.com`, `KIT_CRM_TOKEN` |
+| Email | Mailpit: real SMTP to a local catcher | Point the SMTP credential at your provider |
+| Form | `scripts/chaos.mjs` sends seeded traffic | Your form tool's webhook |
+
+## Limits
+
+- **At-least-once delivery with idempotent effects, not exactly-once.** The deal is upserted by the delivery's key, so a retry can't add a second one. The stand-in CRM fails before it writes; a real timeout after a contact was created could still repeat that create on retry.
+- **SQLite only.** The claim relies on insert order matching commit order, which holds on SQLite (n8n's default). On Postgres, two deliveries within milliseconds could both win; keep the final write an upsert by key, as the deal is here, or claim through a table with a unique index.
+- **The waiting delivery waits 3 s.** If the first create for a new person takes longer (it did during the outage), the second delivery goes to dead letters and replays cleanly.
+- **Timings depend on the host.** The run above used a 2-CPU Colima VM shared with two other n8n instances.
+- **The Claude explanation sees only the error text,** never the payload, and it suggests where to look; it doesn't change anything.
+- Make and Zapier equivalents are a mapping, not something built or run here.
+
+## Layout
+
+```
+lib/          key, claim, contact, retry, http, invariant, heartbeat, deadletter, digest
+examples/     the registration form's own logic (totals in cents, deal upsert)
+workflows/    generated n8n JSON: 8 kit workflows, 3 examples, the table schemas
+scripts/      build-workflows, provision, up/down, chaos, export-executions
+standins/     the CRM stand-in and the chaos console page
+executions/   the recorded run: chaos-report.json, executions.json
+test/         unit tests (node:test); CI also runs a 40-submission chaos run on n8n in Docker
+```
+
+MIT. Built by Isaiah Bjorklund.

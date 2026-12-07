@@ -61,12 +61,12 @@
       "typeVersion": 1,
       "position": [
         0,
-        -300
+        -210
       ],
       "parameters": {
         "content": "## The typical build\nWebhook → create contact → create deal. The way most first versions look, in n8n or as a Zap. No key, no lookup, no retries, no error workflow.\n\nIt gets the same traffic as the kit in `npm run chaos`.",
         "width": 560,
-        "height": 200,
+        "height": 130,
         "color": 7
       }
     }

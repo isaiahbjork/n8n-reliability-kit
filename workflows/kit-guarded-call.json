@@ -95,12 +95,12 @@
       "typeVersion": 1,
       "position": [
         168,
-        -400
+        -229.99999999999997
       ],
       "parameters": {
         "content": "## Guarded call\n1. **Invariants first.** Every check must hold before anything outside n8n changes; a failed check stops the run with both values, e.g. `amount_paid_cents: expected 67230, got 74700`.\n2. **Then the call**, retried only when it can succeed later (network, 408, 429, 5xx) with exponential backoff, jitter and Retry-After.",
         "width": 620,
-        "height": 220,
+        "height": 150,
         "color": 7
       }
     }

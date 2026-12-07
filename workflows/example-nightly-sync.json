@@ -89,12 +89,12 @@
       "typeVersion": 1,
       "position": [
         0,
-        -320
+        -210
       ],
       "parameters": {
         "content": "## A scheduled workflow with a heartbeat\nStands in for any nightly sync. The last node records a success; *Kit · Heartbeat monitor* alerts if it goes quiet, including when the workflow is switched off and no error is ever raised.",
         "width": 640,
-        "height": 200,
+        "height": 130,
         "color": 7
       }
     }
