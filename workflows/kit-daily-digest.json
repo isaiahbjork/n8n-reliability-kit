@@ -1,0 +1,394 @@
+{
+  "name": "Kit · Daily digest",
+  "nodes": [
+    {
+      "id": "e44fdb78-e756-472a-a754-b54881ddd046",
+      "name": "Every day at 08:00",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        -100
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "triggerAtHour": 8
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "4681f3c8-c28b-4292-acd5-77749f510a16",
+      "name": "POST /webhook/kit-digest",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        0,
+        100
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "kit-digest",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "webhookId": "f165dbfe-730c-43cd-a0b0-9e894fd073c4"
+    },
+    {
+      "id": "4c42cf2e-02f1-4b1c-a6fb-e7d9b1069025",
+      "name": "Deliveries, last 24 h",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        280,
+        0
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "kit_keys"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "createdAt",
+              "condition": "gte",
+              "keyValue": "={{ $now.minus({ hours: 24 }).toISO() }}"
+            }
+          ]
+        },
+        "returnAll": true,
+        "orderBy": true,
+        "orderByColumn": "id",
+        "orderByDirection": "ASC"
+      },
+      "alwaysOutputData": true,
+      "executeOnce": true
+    },
+    {
+      "id": "f44e6dc7-9906-40bb-ab41-3fa9a9183aa3",
+      "name": "Dead letters",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        560,
+        0
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "kit_dead_letters"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": []
+        },
+        "returnAll": true,
+        "orderBy": true,
+        "orderByColumn": "id",
+        "orderByDirection": "ASC"
+      },
+      "alwaysOutputData": true,
+      "executeOnce": true
+    },
+    {
+      "id": "90178cb4-aa0e-4309-a9bc-5c95dcfc1e6c",
+      "name": "Schedules",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        840,
+        0
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "kit_schedules"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": []
+        },
+        "returnAll": true,
+        "orderBy": true,
+        "orderByColumn": "id",
+        "orderByDirection": "ASC"
+      },
+      "alwaysOutputData": true,
+      "executeOnce": true
+    },
+    {
+      "id": "61e68ecb-d16a-4128-a9c6-51da69aa636b",
+      "name": "Build digest",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1120,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// ---- lib/heartbeat.js (inlined by scripts/build-workflows.mjs; edit the file, not this node)\n// \"It didn't run\" is the failure nobody gets an error for. Every scheduled workflow writes a\n// heartbeat when it succeeds; the monitor compares each one with the cadence it should keep.\n//\n// A schedule row: { workflow, cadence_seconds, grace_seconds, last_success_at, last_alert_at,\n// watch_since, enabled }. One alert per silence: after alerting, the monitor stays quiet until the\n// workflow succeeds again.\n//\n// Self-contained: inlined into Code nodes by build-workflows.mjs and imported by the tests.\n\nfunction findSilent(schedules, now = Date.now(), timeZone = 'UTC') {\n  const silent = [];\n  for (const s of schedules) {\n    if (s.enabled === false || !Number(s.cadence_seconds)) continue;\n    const base = Date.parse(s.last_success_at || s.watch_since || s.createdAt);\n    if (Number.isNaN(base)) throw new Error(`schedule \"${s.workflow}\" has no last_success_at or watch_since`);\n    const due = base + (Number(s.cadence_seconds) + Number(s.grace_seconds)) * 1000;\n    if (now <= due) continue;\n    if (s.last_alert_at && Date.parse(s.last_alert_at) > base) continue;\n    const overdue = Math.round((now - due) / 1000);\n    silent.push({\n      id: s.id,\n      workflow: s.workflow,\n      last_success_at: s.last_success_at || null,\n      overdue_seconds: overdue,\n      message: describeSilence(s, now, timeZone, overdue),\n    });\n  }\n  return silent;\n}\n\nfunction describeSilence(s, now, timeZone, overdueSeconds) {\n  const cadence = Number(s.cadence_seconds);\n  const since = s.last_success_at\n    ? `hasn't succeeded since ${formatTime(Date.parse(s.last_success_at), now, timeZone, cadence < 120)}`\n    : `hasn't succeeded since monitoring started at ${formatTime(Date.parse(s.watch_since || s.createdAt), now, timeZone, cadence < 120)}`;\n  return `${s.workflow} ${since}. It should run every ${formatDuration(cadence)}; it is ${formatDuration(overdueSeconds)} past its ${formatDuration(Number(s.grace_seconds))} grace period.`;\n}\n\nfunction formatDuration(seconds) {\n  const s = Math.max(0, Math.round(seconds));\n  if (s < 60) return `${s} s`;\n  if (s < 3600) return `${Math.round(s / 60)} min`;\n  const h = Math.floor(s / 3600);\n  const m = Math.round((s % 3600) / 60);\n  return m ? `${h} h ${m} min` : `${h} h`;\n}\n\nfunction formatTime(ts, now, timeZone = 'UTC', withSeconds = false) {\n  const opts = { timeZone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' };\n  if (withSeconds) opts.second = '2-digit';\n  const day = (t) => new Intl.DateTimeFormat('en-CA', { timeZone, dateStyle: 'short' }).format(t);\n  const clock = new Intl.DateTimeFormat('en-GB', opts).format(ts);\n  const zone = timeZone === 'UTC' ? 'UTC' : timeZone;\n  if (day(ts) === day(now)) return `${clock} ${zone}`;\n  const date = new Intl.DateTimeFormat('en-US', { timeZone, month: 'short', day: 'numeric' }).format(ts);\n  return `${date}, ${clock} ${zone}`;\n}\n\n// ---- lib/digest.js (inlined by scripts/build-workflows.mjs; edit the file, not this node)\n// The daily health digest: what came in, what was blocked, what failed and what is still waiting.\n//\n// Inputs are rows read from the kit's Data Tables. Uses findSilent() from heartbeat.js, which\n// build-workflows.mjs inlines into the same Code node.\n//\n// Self-contained apart from that: inlined by build-workflows.mjs and imported by the tests.\n\n\nconst parse = (t) => {\n  if (!t) return null;\n  try {\n    return JSON.parse(t);\n  } catch {\n    return null;\n  }\n};\n\nfunction digestStats({ keys, deadLetters, schedules, now = Date.now(), windowHours = 24, timeZone = 'UTC' }) {\n  const from = now - windowHours * 3600 * 1000;\n  const inWindow = (r) => Date.parse(r.createdAt) >= from && Date.parse(r.createdAt) <= now;\n  const deliveries = keys.filter((r) => r.scope !== 'lock' && inWindow(r));\n  const count = (s) => deliveries.filter((r) => r.status === s).length;\n  const retries = deliveries.reduce((n, r) => n + (Number(parse(r.result)?.retries) || 0), 0);\n\n  const open = deadLetters.filter((d) => d.status === 'open');\n  const groups = new Map();\n  for (const d of open) {\n    const k = `${d.workflow}\\u0000${d.node}\\u0000${d.error}`;\n    const g = groups.get(k) ?? { workflow: d.workflow, node: d.node, error: d.error, kind: d.kind, count: 0 };\n    g.count++;\n    groups.set(k, g);\n  }\n  const top = [...groups.values()].sort((a, b) => b.count - a.count)[0] ?? null;\n\n  const silent = new Map(findSilent(schedules, now, timeZone).map((s) => [s.workflow, s]));\n  return {\n    window_hours: windowHours,\n    from: new Date(from).toISOString(),\n    to: new Date(now).toISOString(),\n    deliveries: deliveries.length,\n    processed: count('done'),\n    duplicates_blocked: count('duplicate'),\n    failed: count('failed'),\n    in_flight: count('received') + count('processing'),\n    retries,\n    dead_letters: {\n      new: deadLetters.filter(inWindow).length,\n      open: open.length,\n      open_held: open.filter((d) => d.kind === 'invariant').length,\n      replayed: deadLetters.filter((d) => d.status === 'replayed' && Date.parse(d.updatedAt) >= from).length,\n    },\n    top_failure: top,\n    schedules: schedules\n      .filter((s) => s.enabled !== false)\n      .map((s) => ({\n        workflow: s.workflow,\n        ok: !silent.has(s.workflow) && !(s.last_alert_at && Date.parse(s.last_alert_at) > Date.parse(s.last_success_at || 0)),\n        last_success_at: s.last_success_at || null,\n        last_success: s.last_success_at ? formatTime(Date.parse(s.last_success_at), now, timeZone, Number(s.cadence_seconds) < 120) : 'never',\n      })),\n  };\n}\n\nconst esc = (s) => String(s ?? '').replace(/[&<>\"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;' })[c]);\nconst fmt = (n) => Number(n).toLocaleString('en-US');\n\nfunction digestEmail(stats, { explanation = null, title = 'n8n health' } = {}) {\n  const dl = stats.dead_letters;\n  const quiet = stats.schedules.filter((s) => !s.ok);\n  const subject =\n    `[${title}] ${fmt(stats.deliveries)} deliveries, ${fmt(stats.duplicates_blocked)} duplicates blocked, ` +\n    `${dl.open} open dead letter${dl.open === 1 ? '' : 's'}` +\n    (quiet.length ? `, ${quiet.length} silent schedule${quiet.length === 1 ? '' : 's'}` : '');\n  const cell = (label, value, note = '') =>\n    `<td style=\"padding:12px 16px;border:1px solid #e6e6ea;vertical-align:top\"><div style=\"font-size:12px;color:#667\">${label}</div><div style=\"font-size:22px;font-weight:600;margin-top:2px\">${value}</div>${note ? `<div style=\"font-size:12px;color:#667;margin-top:2px\">${note}</div>` : ''}</td>`;\n  const scheduleRows = stats.schedules\n    .map(\n      (s) =>\n        `<tr><td style=\"padding:6px 12px 6px 0\">${esc(s.workflow)}</td><td style=\"padding:6px 12px 6px 0;color:${s.ok ? '#067647' : '#b42318'}\">${s.ok ? 'on time' : 'silent'}</td><td style=\"padding:6px 0;color:#667\">last success ${esc(s.last_success)}</td></tr>`,\n    )\n    .join('');\n  const top = stats.top_failure;\n  const html = `<div style=\"font:14px/1.5 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;max-width:640px;color:#111\">\n<p style=\"margin:0 0 4px;font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:#667\">Daily digest · last ${stats.window_hours} h</p>\n<h2 style=\"margin:0 0 16px;font-size:20px;font-weight:600\">${fmt(stats.processed)} processed, ${fmt(stats.duplicates_blocked)} duplicates blocked, ${dl.open} waiting</h2>\n<table style=\"border-collapse:collapse;width:100%;font-size:14px\"><tr>\n${cell('Deliveries', fmt(stats.deliveries))}${cell('Duplicates blocked', fmt(stats.duplicates_blocked), 'same key seen before')}${cell('Retries', fmt(stats.retries), 'outbound calls that needed another try')}\n</tr><tr>\n${cell('Failed runs', fmt(stats.failed), 'sent to dead letters')}${cell('Dead letters open', fmt(dl.open), dl.open_held ? `${dl.open_held} held by a check` : 'none held by a check')}${cell('Replayed', fmt(dl.replayed), 'with their original keys')}\n</tr></table>\n${top ? `<h3 style=\"margin:22px 0 6px;font-size:15px\">Most common open failure (${top.count}×)</h3><p style=\"margin:0\"><b>${esc(top.workflow)}</b> at <b>${esc(top.node)}</b><br><code style=\"font-size:13px\">${esc(top.error)}</code></p>` : ''}\n${explanation ? `<div style=\"margin:12px 0 0;padding:10px 14px;background:#f6f6f8;border-left:3px solid #8a8a99\"><div style=\"font-size:12px;color:#667;margin-bottom:2px\">Likely cause, from the error text (Claude)</div>${esc(explanation)}</div>` : ''}\n<h3 style=\"margin:22px 0 6px;font-size:15px\">Schedules</h3>\n<table style=\"border-collapse:collapse;font-size:14px\">${scheduleRows || '<tr><td>No scheduled workflows registered.</td></tr>'}</table>\n</div>`;\n  const text = [\n    subject,\n    '',\n    `Deliveries ${stats.deliveries} · processed ${stats.processed} · duplicates blocked ${stats.duplicates_blocked} · retries ${stats.retries}`,\n    `Failed ${stats.failed} · dead letters open ${dl.open} (${dl.open_held} held by a check) · replayed ${dl.replayed}`,\n    top ? `Most common open failure (${top.count}x): ${top.workflow} at ${top.node}: ${top.error}` : '',\n    explanation ? `Likely cause (Claude): ${explanation}` : '',\n    ...stats.schedules.map((s) => `${s.workflow}: ${s.ok ? 'on time' : 'SILENT'}, last success ${s.last_success}`),\n  ]\n    .filter((l) => l !== null)\n    .join('\\n');\n  return { subject, html, text };\n}\n\n// ---- this node\nconst rows = (name) => $(name).all().map((i) => i.json).filter((r) => r.id !== undefined);\nconst stats = digestStats({\n  keys: rows('Deliveries, last 24 h'),\n  deadLetters: rows('Dead letters'),\n  schedules: rows('Schedules'),\n  timeZone: $env.GENERIC_TIMEZONE || 'UTC',\n});\nconst t = stats.top_failure;\nconst wantsExplanation = Boolean(t && $env.ANTHROPIC_API_KEY);\nreturn [{ json: { stats, wantsExplanation } }];\n"
+      }
+    },
+    {
+      "id": "ed997db2-2554-46ab-a687-a475152644ec",
+      "name": "Explain the top failure?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1400,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "5b31e343-061c-4e95-a1e3-30aa41aa8d38",
+              "leftValue": "={{ $json.wantsExplanation }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "49d9a2ab-ab07-4a72-a9f8-2c5880ac36ef",
+      "name": "Ask Claude (two lines)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1680,
+        -100
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-api-key",
+              "value": "={{ $env.ANTHROPIC_API_KEY }}"
+            },
+            {
+              "name": "anthropic-version",
+              "value": "2023-06-01"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({\n  model: $env.KIT_EXPLAIN_MODEL || 'claude-haiku-5-5',\n  max_tokens: 160,\n  system: 'You help the person who maintains these n8n workflows. In at most two sentences, say what failed and the most likely cause, using only the workflow name, node name, error text and count given. If the cause is not clear from that, say what to check first. No preamble, no markdown, no fixes beyond that.',\n  messages: [{ role: 'user', content: JSON.stringify($json.stats.top_failure) }]\n}) }}",
+        "options": {
+          "timeout": 20000
+        }
+      },
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "128981e4-7319-4628-aac9-726b9f848a20",
+      "name": "Compose email",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1960,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// ---- lib/heartbeat.js (inlined by scripts/build-workflows.mjs; edit the file, not this node)\n// \"It didn't run\" is the failure nobody gets an error for. Every scheduled workflow writes a\n// heartbeat when it succeeds; the monitor compares each one with the cadence it should keep.\n//\n// A schedule row: { workflow, cadence_seconds, grace_seconds, last_success_at, last_alert_at,\n// watch_since, enabled }. One alert per silence: after alerting, the monitor stays quiet until the\n// workflow succeeds again.\n//\n// Self-contained: inlined into Code nodes by build-workflows.mjs and imported by the tests.\n\nfunction findSilent(schedules, now = Date.now(), timeZone = 'UTC') {\n  const silent = [];\n  for (const s of schedules) {\n    if (s.enabled === false || !Number(s.cadence_seconds)) continue;\n    const base = Date.parse(s.last_success_at || s.watch_since || s.createdAt);\n    if (Number.isNaN(base)) throw new Error(`schedule \"${s.workflow}\" has no last_success_at or watch_since`);\n    const due = base + (Number(s.cadence_seconds) + Number(s.grace_seconds)) * 1000;\n    if (now <= due) continue;\n    if (s.last_alert_at && Date.parse(s.last_alert_at) > base) continue;\n    const overdue = Math.round((now - due) / 1000);\n    silent.push({\n      id: s.id,\n      workflow: s.workflow,\n      last_success_at: s.last_success_at || null,\n      overdue_seconds: overdue,\n      message: describeSilence(s, now, timeZone, overdue),\n    });\n  }\n  return silent;\n}\n\nfunction describeSilence(s, now, timeZone, overdueSeconds) {\n  const cadence = Number(s.cadence_seconds);\n  const since = s.last_success_at\n    ? `hasn't succeeded since ${formatTime(Date.parse(s.last_success_at), now, timeZone, cadence < 120)}`\n    : `hasn't succeeded since monitoring started at ${formatTime(Date.parse(s.watch_since || s.createdAt), now, timeZone, cadence < 120)}`;\n  return `${s.workflow} ${since}. It should run every ${formatDuration(cadence)}; it is ${formatDuration(overdueSeconds)} past its ${formatDuration(Number(s.grace_seconds))} grace period.`;\n}\n\nfunction formatDuration(seconds) {\n  const s = Math.max(0, Math.round(seconds));\n  if (s < 60) return `${s} s`;\n  if (s < 3600) return `${Math.round(s / 60)} min`;\n  const h = Math.floor(s / 3600);\n  const m = Math.round((s % 3600) / 60);\n  return m ? `${h} h ${m} min` : `${h} h`;\n}\n\nfunction formatTime(ts, now, timeZone = 'UTC', withSeconds = false) {\n  const opts = { timeZone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' };\n  if (withSeconds) opts.second = '2-digit';\n  const day = (t) => new Intl.DateTimeFormat('en-CA', { timeZone, dateStyle: 'short' }).format(t);\n  const clock = new Intl.DateTimeFormat('en-GB', opts).format(ts);\n  const zone = timeZone === 'UTC' ? 'UTC' : timeZone;\n  if (day(ts) === day(now)) return `${clock} ${zone}`;\n  const date = new Intl.DateTimeFormat('en-US', { timeZone, month: 'short', day: 'numeric' }).format(ts);\n  return `${date}, ${clock} ${zone}`;\n}\n\n// ---- lib/digest.js (inlined by scripts/build-workflows.mjs; edit the file, not this node)\n// The daily health digest: what came in, what was blocked, what failed and what is still waiting.\n//\n// Inputs are rows read from the kit's Data Tables. Uses findSilent() from heartbeat.js, which\n// build-workflows.mjs inlines into the same Code node.\n//\n// Self-contained apart from that: inlined by build-workflows.mjs and imported by the tests.\n\n\nconst parse = (t) => {\n  if (!t) return null;\n  try {\n    return JSON.parse(t);\n  } catch {\n    return null;\n  }\n};\n\nfunction digestStats({ keys, deadLetters, schedules, now = Date.now(), windowHours = 24, timeZone = 'UTC' }) {\n  const from = now - windowHours * 3600 * 1000;\n  const inWindow = (r) => Date.parse(r.createdAt) >= from && Date.parse(r.createdAt) <= now;\n  const deliveries = keys.filter((r) => r.scope !== 'lock' && inWindow(r));\n  const count = (s) => deliveries.filter((r) => r.status === s).length;\n  const retries = deliveries.reduce((n, r) => n + (Number(parse(r.result)?.retries) || 0), 0);\n\n  const open = deadLetters.filter((d) => d.status === 'open');\n  const groups = new Map();\n  for (const d of open) {\n    const k = `${d.workflow}\\u0000${d.node}\\u0000${d.error}`;\n    const g = groups.get(k) ?? { workflow: d.workflow, node: d.node, error: d.error, kind: d.kind, count: 0 };\n    g.count++;\n    groups.set(k, g);\n  }\n  const top = [...groups.values()].sort((a, b) => b.count - a.count)[0] ?? null;\n\n  const silent = new Map(findSilent(schedules, now, timeZone).map((s) => [s.workflow, s]));\n  return {\n    window_hours: windowHours,\n    from: new Date(from).toISOString(),\n    to: new Date(now).toISOString(),\n    deliveries: deliveries.length,\n    processed: count('done'),\n    duplicates_blocked: count('duplicate'),\n    failed: count('failed'),\n    in_flight: count('received') + count('processing'),\n    retries,\n    dead_letters: {\n      new: deadLetters.filter(inWindow).length,\n      open: open.length,\n      open_held: open.filter((d) => d.kind === 'invariant').length,\n      replayed: deadLetters.filter((d) => d.status === 'replayed' && Date.parse(d.updatedAt) >= from).length,\n    },\n    top_failure: top,\n    schedules: schedules\n      .filter((s) => s.enabled !== false)\n      .map((s) => ({\n        workflow: s.workflow,\n        ok: !silent.has(s.workflow) && !(s.last_alert_at && Date.parse(s.last_alert_at) > Date.parse(s.last_success_at || 0)),\n        last_success_at: s.last_success_at || null,\n        last_success: s.last_success_at ? formatTime(Date.parse(s.last_success_at), now, timeZone, Number(s.cadence_seconds) < 120) : 'never',\n      })),\n  };\n}\n\nconst esc = (s) => String(s ?? '').replace(/[&<>\"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;' })[c]);\nconst fmt = (n) => Number(n).toLocaleString('en-US');\n\nfunction digestEmail(stats, { explanation = null, title = 'n8n health' } = {}) {\n  const dl = stats.dead_letters;\n  const quiet = stats.schedules.filter((s) => !s.ok);\n  const subject =\n    `[${title}] ${fmt(stats.deliveries)} deliveries, ${fmt(stats.duplicates_blocked)} duplicates blocked, ` +\n    `${dl.open} open dead letter${dl.open === 1 ? '' : 's'}` +\n    (quiet.length ? `, ${quiet.length} silent schedule${quiet.length === 1 ? '' : 's'}` : '');\n  const cell = (label, value, note = '') =>\n    `<td style=\"padding:12px 16px;border:1px solid #e6e6ea;vertical-align:top\"><div style=\"font-size:12px;color:#667\">${label}</div><div style=\"font-size:22px;font-weight:600;margin-top:2px\">${value}</div>${note ? `<div style=\"font-size:12px;color:#667;margin-top:2px\">${note}</div>` : ''}</td>`;\n  const scheduleRows = stats.schedules\n    .map(\n      (s) =>\n        `<tr><td style=\"padding:6px 12px 6px 0\">${esc(s.workflow)}</td><td style=\"padding:6px 12px 6px 0;color:${s.ok ? '#067647' : '#b42318'}\">${s.ok ? 'on time' : 'silent'}</td><td style=\"padding:6px 0;color:#667\">last success ${esc(s.last_success)}</td></tr>`,\n    )\n    .join('');\n  const top = stats.top_failure;\n  const html = `<div style=\"font:14px/1.5 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;max-width:640px;color:#111\">\n<p style=\"margin:0 0 4px;font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:#667\">Daily digest · last ${stats.window_hours} h</p>\n<h2 style=\"margin:0 0 16px;font-size:20px;font-weight:600\">${fmt(stats.processed)} processed, ${fmt(stats.duplicates_blocked)} duplicates blocked, ${dl.open} waiting</h2>\n<table style=\"border-collapse:collapse;width:100%;font-size:14px\"><tr>\n${cell('Deliveries', fmt(stats.deliveries))}${cell('Duplicates blocked', fmt(stats.duplicates_blocked), 'same key seen before')}${cell('Retries', fmt(stats.retries), 'outbound calls that needed another try')}\n</tr><tr>\n${cell('Failed runs', fmt(stats.failed), 'sent to dead letters')}${cell('Dead letters open', fmt(dl.open), dl.open_held ? `${dl.open_held} held by a check` : 'none held by a check')}${cell('Replayed', fmt(dl.replayed), 'with their original keys')}\n</tr></table>\n${top ? `<h3 style=\"margin:22px 0 6px;font-size:15px\">Most common open failure (${top.count}×)</h3><p style=\"margin:0\"><b>${esc(top.workflow)}</b> at <b>${esc(top.node)}</b><br><code style=\"font-size:13px\">${esc(top.error)}</code></p>` : ''}\n${explanation ? `<div style=\"margin:12px 0 0;padding:10px 14px;background:#f6f6f8;border-left:3px solid #8a8a99\"><div style=\"font-size:12px;color:#667;margin-bottom:2px\">Likely cause, from the error text (Claude)</div>${esc(explanation)}</div>` : ''}\n<h3 style=\"margin:22px 0 6px;font-size:15px\">Schedules</h3>\n<table style=\"border-collapse:collapse;font-size:14px\">${scheduleRows || '<tr><td>No scheduled workflows registered.</td></tr>'}</table>\n</div>`;\n  const text = [\n    subject,\n    '',\n    `Deliveries ${stats.deliveries} · processed ${stats.processed} · duplicates blocked ${stats.duplicates_blocked} · retries ${stats.retries}`,\n    `Failed ${stats.failed} · dead letters open ${dl.open} (${dl.open_held} held by a check) · replayed ${dl.replayed}`,\n    top ? `Most common open failure (${top.count}x): ${top.workflow} at ${top.node}: ${top.error}` : '',\n    explanation ? `Likely cause (Claude): ${explanation}` : '',\n    ...stats.schedules.map((s) => `${s.workflow}: ${s.ok ? 'on time' : 'SILENT'}, last success ${s.last_success}`),\n  ]\n    .filter((l) => l !== null)\n    .join('\\n');\n  return { subject, html, text };\n}\n\n// ---- this node\nconst { stats } = $('Build digest').first().json;\nconst r = $input.first().json;\nconst explanation = Array.isArray(r.content) ? r.content.filter((b) => b.type === 'text').map((b) => b.text).join(' ').trim() : null;\nconst usage = r.usage ? { model: r.model, input_tokens: r.usage.input_tokens, output_tokens: r.usage.output_tokens } : null;\nreturn [{ json: { stats, explanation, usage, ...digestEmail(stats, { explanation }) } }];\n"
+      }
+    },
+    {
+      "id": "be2b347d-a383-4f4e-ae20-6025c3dfe603",
+      "name": "Digest email",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        2240,
+        0
+      ],
+      "parameters": {
+        "fromEmail": "={{ $env.KIT_ALERT_FROM }}",
+        "toEmail": "={{ $env.KIT_ALERT_TO }}",
+        "subject": "={{ $json.subject }}",
+        "emailFormat": "both",
+        "text": "={{ $json.text }}",
+        "html": "={{ $json.html }}",
+        "options": {
+          "appendAttribution": false
+        }
+      }
+    },
+    {
+      "id": "72c98057-5559-422d-a5c4-8fcc2eb2eec2",
+      "name": "Done",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2520,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const c = $('Compose email').first().json;\nreturn [{ json: { subject: c.subject, stats: c.stats, explanation: c.explanation, usage: c.usage } }];"
+      }
+    }
+  ],
+  "connections": {
+    "Every day at 08:00": {
+      "main": [
+        [
+          {
+            "node": "Deliveries, last 24 h",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "POST /webhook/kit-digest": {
+      "main": [
+        [
+          {
+            "node": "Deliveries, last 24 h",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Deliveries, last 24 h": {
+      "main": [
+        [
+          {
+            "node": "Dead letters",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Dead letters": {
+      "main": [
+        [
+          {
+            "node": "Schedules",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Schedules": {
+      "main": [
+        [
+          {
+            "node": "Build digest",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build digest": {
+      "main": [
+        [
+          {
+            "node": "Explain the top failure?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Explain the top failure?": {
+      "main": [
+        [
+          {
+            "node": "Ask Claude (two lines)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Compose email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ask Claude (two lines)": {
+      "main": [
+        [
+          {
+            "node": "Compose email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compose email": {
+      "main": [
+        [
+          {
+            "node": "Digest email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Digest email": {
+      "main": [
+        [
+          {
+            "node": "Done",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true
+  }
+}

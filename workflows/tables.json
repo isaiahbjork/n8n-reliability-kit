@@ -1,0 +1,38 @@
+{
+  "kit_keys": [
+    { "name": "key", "type": "string" },
+    { "name": "scope", "type": "string" },
+    { "name": "status", "type": "string" },
+    { "name": "execution_id", "type": "string" },
+    { "name": "webhook", "type": "string" },
+    { "name": "payload", "type": "string" },
+    { "name": "headers", "type": "string" },
+    { "name": "received_at", "type": "date" },
+    { "name": "result", "type": "string" }
+  ],
+  "kit_dead_letters": [
+    { "name": "workflow", "type": "string" },
+    { "name": "workflow_id", "type": "string" },
+    { "name": "node", "type": "string" },
+    { "name": "error", "type": "string" },
+    { "name": "kind", "type": "string" },
+    { "name": "execution_id", "type": "string" },
+    { "name": "key", "type": "string" },
+    { "name": "payload", "type": "string" },
+    { "name": "headers", "type": "string" },
+    { "name": "webhook", "type": "string" },
+    { "name": "replayable", "type": "boolean" },
+    { "name": "status", "type": "string" },
+    { "name": "alerted", "type": "boolean" },
+    { "name": "replay_note", "type": "string" }
+  ],
+  "kit_schedules": [
+    { "name": "workflow", "type": "string" },
+    { "name": "cadence_seconds", "type": "number" },
+    { "name": "grace_seconds", "type": "number" },
+    { "name": "last_success_at", "type": "date" },
+    { "name": "last_alert_at", "type": "date" },
+    { "name": "watch_since", "type": "date" },
+    { "name": "enabled", "type": "boolean" }
+  ]
+}

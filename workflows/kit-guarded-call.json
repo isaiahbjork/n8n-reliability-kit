@@ -1,0 +1,158 @@
+{
+  "name": "Kit · Guarded call",
+  "nodes": [
+    {
+      "id": "1d975bbc-d5b3-429f-acbd-33e4bfd9466f",
+      "name": "When called by another workflow",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "inputSource": "passthrough"
+      }
+    },
+    {
+      "id": "026ea074-b2eb-4acb-ac69-95a2083502f9",
+      "name": "Check invariants",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        280,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// ---- lib/invariant.js (inlined by scripts/build-workflows.mjs; edit the file, not this node)\n// Checks that must hold before a run is allowed to change anything outside n8n.\n//\n// Each check is { name, expected, actual }. Numbers compare exactly (use integer cents), so\n// 129.00 and 128.99 never pass as \"close enough\". A failed check stops the run with both values.\n//\n// Self-contained: inlined into Code nodes by build-workflows.mjs and imported by the tests.\n\nfunction checkInvariants(checks) {\n  if (!Array.isArray(checks)) throw new Error('checks must be an array of { name, expected, actual }');\n  const failed = [];\n  for (const c of checks) {\n    if (!c || !c.name) throw new Error('every check needs a name');\n    if (!Object.is(c.expected, c.actual)) {\n      const diff = typeof c.expected === 'number' && typeof c.actual === 'number' ? c.actual - c.expected : null;\n      failed.push({ name: c.name, expected: c.expected, actual: c.actual, diff });\n    }\n  }\n  return { ok: failed.length === 0, failed, message: failed.map(describe).join('; ') };\n}\n\nfunction describe(f) {\n  const off = f.diff === null ? '' : ` (off by ${f.diff > 0 ? '+' : ''}${f.diff})`;\n  return `${f.name}: expected ${JSON.stringify(f.expected)}, got ${JSON.stringify(f.actual)}${off}`;\n}\n\n// ---- this node\n// Input: { label, checks: [{ name, expected, actual }], request: { method, url, body, auth_env } | null,\n//          retry: { maxTries, baseMs, maxMs } }\nconst d = $input.first().json;\nreturn [{ json: { ...d, check: checkInvariants(d.checks ?? []) } }];\n"
+      }
+    },
+    {
+      "id": "95c30144-09ff-48df-aa2f-65766ea62c21",
+      "name": "Checks pass?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        560,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "38301a4a-5efe-4922-a769-d5446ea7acb1",
+              "leftValue": "={{ $json.check.ok }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "17bbb324-651f-492e-a76e-262a92bfe83e",
+      "name": "Stop: invariant failed",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [
+        840,
+        200
+      ],
+      "parameters": {
+        "errorMessage": "=Invariant failed: {{ $json.check.message }}"
+      }
+    },
+    {
+      "id": "7f260574-33f1-4e1e-a140-2c5e312485ac",
+      "name": "Call with backoff",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        840,
+        -100
+      ],
+      "parameters": {
+        "jsCode": "// ---- lib/retry.js (inlined by scripts/build-workflows.mjs; edit the file, not this node)\n// Outbound calls with backoff.\n//\n// n8n's own \"Retry on fail\" setting retries every error, including a 400 that will never succeed,\n// and waits a fixed interval of at most 5 s. This retries only what can succeed later (network\n// errors, 408, 429 and 5xx), backs off exponentially with jitter, honours Retry-After, and reports\n// how many attempts it took.\n//\n// Self-contained: inlined into Code nodes by build-workflows.mjs and imported by the tests.\n\nfunction isRetryable(status) {\n  if (status === undefined || status === null) return true; // network error, timeout\n  return status === 408 || status === 429 || status >= 500;\n}\n\n// \"Equal jitter\": half the capped exponential delay, plus a random part of the other half.\nfunction backoffDelay(attempt, { baseMs = 500, maxMs = 8000 } = {}, rand = Math.random) {\n  const cap = Math.min(maxMs, baseMs * 2 ** (attempt - 1));\n  return Math.round(cap / 2 + rand() * (cap / 2));\n}\n\nfunction retryAfterMs(headers, now = Date.now()) {\n  if (!headers) return null;\n  const raw = Object.entries(headers).find(([k]) => k.toLowerCase() === 'retry-after')?.[1];\n  if (raw === undefined) return null;\n  const v = String(Array.isArray(raw) ? raw[0] : raw).trim();\n  if (/^\\d+(\\.\\d+)?$/.test(v)) return Math.round(Number(v) * 1000);\n  const at = Date.parse(v);\n  return Number.isNaN(at) ? null : Math.max(0, at - now);\n}\n\nclass RetryError extends Error {\n  constructor(message, details) {\n    super(message);\n    this.name = 'RetryError';\n    this.details = details;\n  }\n}\n\n// doRequest() resolves to { status, headers, body } for any HTTP status and throws only when there\n// was no response at all.\nasync function callWithRetry(doRequest, opts = {}) {\n  const { maxTries = 5, baseMs = 500, maxMs = 8000, label = 'request' } = opts;\n  const sleep = opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));\n  const rand = opts.rand ?? Math.random;\n  const history = [];\n  let waited = 0;\n  for (let attempt = 1; attempt <= maxTries; attempt++) {\n    let res;\n    let error;\n    try {\n      res = await doRequest(attempt);\n    } catch (e) {\n      error = e;\n    }\n    const status = res?.status;\n    history.push(status ?? String(error?.code || error?.message || 'error'));\n    if (res && status < 400) return { ...res, attempts: attempt, waited_ms: waited, history };\n    if (!isRetryable(status) || attempt === maxTries) {\n      const why = res ? `HTTP ${status}` : `${error?.code || 'network error'}: ${error?.message}`;\n      throw new RetryError(`${label} failed after ${attempt} attempt${attempt > 1 ? 's' : ''}: ${why}`, {\n        status: status ?? null,\n        body: res?.body ?? null,\n        attempts: attempt,\n        waited_ms: waited,\n        history,\n        retryable: isRetryable(status),\n      });\n    }\n    const delay = Math.min(maxMs, retryAfterMs(res?.headers) ?? backoffDelay(attempt, { baseMs, maxMs }, rand));\n    waited += delay;\n    await sleep(delay);\n  }\n}\n\n// ---- lib/http.js (inlined by scripts/build-workflows.mjs; edit the file, not this node)\n// The one way the kit's Code nodes call out: through retry.js, with the status and attempts kept.\n//\n// `helpers` is n8n's `this.helpers` inside a Code node (or anything with the same httpRequest).\n// Tokens come from n8n's environment by name (authEnv), so they never appear in execution data.\n//\n// Self-contained apart from retry.js, which build-workflows.mjs inlines alongside it.\n\n\nfunction makeCaller(helpers, { base = '', token = '', retry = {} } = {}) {\n  const root = String(base || '').replace(/\\/+$/, '');\n  const caller = {\n    retries: 0,\n    async call(method, pathOrUrl, body, label) {\n      const url = /^https?:\\/\\//.test(pathOrUrl) ? pathOrUrl : root + pathOrUrl;\n      if (!/^https?:\\/\\//.test(url)) throw new Error(`${label || 'request'}: no base URL configured for ${pathOrUrl}`);\n      const headers = token ? { Authorization: 'Bearer ' + token } : {};\n      const res = await callWithRetry(\n        async () => {\n          const r = await helpers.httpRequest({\n            method,\n            url,\n            body,\n            json: true,\n            headers,\n            returnFullResponse: true,\n            ignoreHttpStatusErrors: true,\n            timeout: 10000,\n          });\n          return { status: r.statusCode, headers: r.headers, body: r.body };\n        },\n        { label: label || `${method} ${url}`, ...retry },\n      );\n      caller.retries += res.attempts - 1;\n      return res;\n    },\n  };\n  return caller;\n}\n\n// ---- this node\nconst d = $input.first().json;\nif (!d.request) return [{ json: { label: d.label, checked: d.checks?.length ?? 0, attempts: 0, retries: 0 } }];\nconst r = d.request;\nconst caller = makeCaller(this.helpers, { token: r.auth_env ? $env[r.auth_env] : '', retry: d.retry ?? {} });\nconst res = await caller.call(r.method || 'POST', r.url, r.body, d.label);\nreturn [{ json: { label: d.label, status: res.status, body: res.body, attempts: res.attempts, retries: res.attempts - 1, waited_ms: res.waited_ms } }];\n"
+      }
+    },
+    {
+      "id": "993085ee-c6d8-4e31-abfb-b536e77c02a3",
+      "name": "Note: Guarded call",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        168,
+        -400
+      ],
+      "parameters": {
+        "content": "## Guarded call\n1. **Invariants first.** Every check must hold before anything outside n8n changes; a failed check stops the run with both values, e.g. `amount_paid_cents: expected 67230, got 74700`.\n2. **Then the call**, retried only when it can succeed later (network, 408, 429, 5xx) with exponential backoff, jitter and Retry-After.",
+        "width": 620,
+        "height": 220,
+        "color": 7
+      }
+    }
+  ],
+  "connections": {
+    "When called by another workflow": {
+      "main": [
+        [
+          {
+            "node": "Check invariants",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check invariants": {
+      "main": [
+        [
+          {
+            "node": "Checks pass?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Checks pass?": {
+      "main": [
+        [
+          {
+            "node": "Call with backoff",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Stop: invariant failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true
+  }
+}

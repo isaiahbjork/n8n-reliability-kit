@@ -1,0 +1,260 @@
+{
+  "name": "Kit · Replay",
+  "nodes": [
+    {
+      "id": "f708ed1f-0ad2-43e8-a2c8-b1bd6d0e4acf",
+      "name": "POST /webhook/kit-replay",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "kit-replay",
+        "responseMode": "lastNode",
+        "responseData": "allEntries",
+        "options": {}
+      },
+      "webhookId": "4b2a9c6f-53e9-4ea9-a6ba-141df54d5eca"
+    },
+    {
+      "id": "3e35fe2f-106c-441b-a1d7-8677bfb3f74d",
+      "name": "Open dead letters",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        280,
+        0
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "kit_dead_letters"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "status",
+              "condition": "eq",
+              "keyValue": "open"
+            },
+            {
+              "keyName": "replayable",
+              "condition": "eq",
+              "keyValue": "={{ true }}"
+            }
+          ]
+        },
+        "returnAll": true,
+        "orderBy": true,
+        "orderByColumn": "id",
+        "orderByDirection": "ASC"
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "id": "e8e6b3d8-a0a0-4875-af87-cc6c789ed126",
+      "name": "Pick",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        560,
+        0
+      ],
+      "parameters": {
+        "jsCode": "\n// Body: { \"ids\": [12, 13] } replays those; {} replays every open, replayable dead letter.\nconst want = $('POST /webhook/kit-replay').first().json.body?.ids;\nconst rows = $input.all().map((i) => i.json).filter((r) => r.id !== undefined);\nconst pick = Array.isArray(want) && want.length ? rows.filter((r) => want.map(Number).includes(r.id)) : rows;\nreturn pick.map((r) => {\n  const headers = { ...JSON.parse(r.headers || '{}'), 'Idempotency-Key': r.key, 'X-Kit-Replay': String(r.id) };\n  return { json: { id: r.id, key: r.key, url: ($env.KIT_SELF_BASE || 'http://localhost:5678') + '/webhook/' + r.webhook, headers, payload: r.payload } };\n});"
+      }
+    },
+    {
+      "id": "7fc86213-ab90-4706-a236-b3236f63de25",
+      "name": "Re-post with its original key",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        840,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.url }}",
+        "sendHeaders": true,
+        "specifyHeaders": "json",
+        "jsonHeaders": "={{ JSON.stringify($json.headers) }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ $json.payload }}",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "10980c45-bce4-428b-a52e-a2b401cbdec5",
+      "name": "Mark replayed",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1120,
+        0
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "kit_dead_letters"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "id",
+              "condition": "eq",
+              "keyValue": "={{ $('Pick').item.json.id }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "status": "replayed",
+            "replay_note": "={{ 'HTTP ' + $json.statusCode + ' at ' + $now.toISO() }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "replay_note",
+              "displayName": "replay_note",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "6a0fb246-e060-4252-a69a-7b8be75b0856",
+      "name": "Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1400,
+        0
+      ],
+      "parameters": {
+        "jsCode": "\nconst sent = $('Pick').all().map((i, n) => ({ id: i.json.id, key: i.json.key, status: $('Re-post with its original key').all()[n]?.json.statusCode }));\nreturn [{ json: { replayed: sent.length, sent } }];"
+      },
+      "executeOnce": true
+    },
+    {
+      "id": "a70c85bc-01d4-448e-ad3e-0fc801c01783",
+      "name": "Note: Replay",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        168,
+        -380
+      ],
+      "parameters": {
+        "content": "## Replay\nRe-posts each stored payload to the webhook it first came in on, with its original key in `Idempotency-Key`. The intake treats the failed claim as dead, so the replay runs; if the first run did get through after all, the duplicate check stops it. A replay can't create a second record.",
+        "width": 700,
+        "height": 200,
+        "color": 7
+      }
+    }
+  ],
+  "connections": {
+    "POST /webhook/kit-replay": {
+      "main": [
+        [
+          {
+            "node": "Open dead letters",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Open dead letters": {
+      "main": [
+        [
+          {
+            "node": "Pick",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pick": {
+      "main": [
+        [
+          {
+            "node": "Re-post with its original key",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Re-post with its original key": {
+      "main": [
+        [
+          {
+            "node": "Mark replayed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark replayed": {
+      "main": [
+        [
+          {
+            "node": "Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true
+  }
+}

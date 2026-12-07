@@ -1,0 +1,198 @@
+{
+  "name": "Kit · Heartbeat monitor",
+  "nodes": [
+    {
+      "id": "2b47fd51-f406-46f6-a491-d9e8d5894195",
+      "name": "Every 15 minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 15
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "08e9c0b7-3c09-41a1-a252-2d97745a027f",
+      "name": "Read schedules",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        280,
+        0
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "kit_schedules"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "enabled",
+              "condition": "eq",
+              "keyValue": "={{ true }}"
+            }
+          ]
+        },
+        "returnAll": true,
+        "orderBy": true,
+        "orderByColumn": "id",
+        "orderByDirection": "ASC"
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "id": "0ca744e8-f3c0-4284-a1ed-1a3add94b59b",
+      "name": "Find silent schedules",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        560,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// ---- lib/heartbeat.js (inlined by scripts/build-workflows.mjs; edit the file, not this node)\n// \"It didn't run\" is the failure nobody gets an error for. Every scheduled workflow writes a\n// heartbeat when it succeeds; the monitor compares each one with the cadence it should keep.\n//\n// A schedule row: { workflow, cadence_seconds, grace_seconds, last_success_at, last_alert_at,\n// watch_since, enabled }. One alert per silence: after alerting, the monitor stays quiet until the\n// workflow succeeds again.\n//\n// Self-contained: inlined into Code nodes by build-workflows.mjs and imported by the tests.\n\nfunction findSilent(schedules, now = Date.now(), timeZone = 'UTC') {\n  const silent = [];\n  for (const s of schedules) {\n    if (s.enabled === false || !Number(s.cadence_seconds)) continue;\n    const base = Date.parse(s.last_success_at || s.watch_since || s.createdAt);\n    if (Number.isNaN(base)) throw new Error(`schedule \"${s.workflow}\" has no last_success_at or watch_since`);\n    const due = base + (Number(s.cadence_seconds) + Number(s.grace_seconds)) * 1000;\n    if (now <= due) continue;\n    if (s.last_alert_at && Date.parse(s.last_alert_at) > base) continue;\n    const overdue = Math.round((now - due) / 1000);\n    silent.push({\n      id: s.id,\n      workflow: s.workflow,\n      last_success_at: s.last_success_at || null,\n      overdue_seconds: overdue,\n      message: describeSilence(s, now, timeZone, overdue),\n    });\n  }\n  return silent;\n}\n\nfunction describeSilence(s, now, timeZone, overdueSeconds) {\n  const cadence = Number(s.cadence_seconds);\n  const since = s.last_success_at\n    ? `hasn't succeeded since ${formatTime(Date.parse(s.last_success_at), now, timeZone, cadence < 120)}`\n    : `hasn't succeeded since monitoring started at ${formatTime(Date.parse(s.watch_since || s.createdAt), now, timeZone, cadence < 120)}`;\n  return `${s.workflow} ${since}. It should run every ${formatDuration(cadence)}; it is ${formatDuration(overdueSeconds)} past its ${formatDuration(Number(s.grace_seconds))} grace period.`;\n}\n\nfunction formatDuration(seconds) {\n  const s = Math.max(0, Math.round(seconds));\n  if (s < 60) return `${s} s`;\n  if (s < 3600) return `${Math.round(s / 60)} min`;\n  const h = Math.floor(s / 3600);\n  const m = Math.round((s % 3600) / 60);\n  return m ? `${h} h ${m} min` : `${h} h`;\n}\n\nfunction formatTime(ts, now, timeZone = 'UTC', withSeconds = false) {\n  const opts = { timeZone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' };\n  if (withSeconds) opts.second = '2-digit';\n  const day = (t) => new Intl.DateTimeFormat('en-CA', { timeZone, dateStyle: 'short' }).format(t);\n  const clock = new Intl.DateTimeFormat('en-GB', opts).format(ts);\n  const zone = timeZone === 'UTC' ? 'UTC' : timeZone;\n  if (day(ts) === day(now)) return `${clock} ${zone}`;\n  const date = new Intl.DateTimeFormat('en-US', { timeZone, month: 'short', day: 'numeric' }).format(ts);\n  return `${date}, ${clock} ${zone}`;\n}\n\n// ---- this node\nconst rows = $input.all().map((i) => i.json).filter((r) => r.id !== undefined);\nreturn findSilent(rows, Date.now(), $env.GENERIC_TIMEZONE || 'UTC').map((s) => ({ json: s }));\n"
+      }
+    },
+    {
+      "id": "037fc176-9435-4632-a63f-08ac0bcf6b82",
+      "name": "Silence alert",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        840,
+        0
+      ],
+      "parameters": {
+        "fromEmail": "={{ $env.KIT_ALERT_FROM }}",
+        "toEmail": "={{ $env.KIT_ALERT_TO }}",
+        "subject": "=[n8n] {{ $json.workflow }} hasn't run",
+        "emailFormat": "both",
+        "text": "={{ $json.message }}",
+        "html": "=<div style=\"font:14px/1.5 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;max-width:620px;color:#111\"><p style=\"margin:0 0 4px;font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:#b42318\">Silent schedule</p><h2 style=\"margin:0 0 12px;font-size:20px;font-weight:600\">{{ $json.workflow }} hasn't run</h2><p style=\"margin:0\">{{ $json.message }}</p><p style=\"margin:14px 0 0;color:#667;font-size:12px\">No error was raised: a workflow that never starts can't fail. This alert comes from the heartbeat it should have written. One alert per silence; the next one comes only after it succeeds and goes quiet again.</p></div>",
+        "options": {
+          "appendAttribution": false
+        }
+      }
+    },
+    {
+      "id": "76cf05e4-f158-435a-a27c-d27e4360bb20",
+      "name": "Mark alerted",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1120,
+        0
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "kit_schedules"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "id",
+              "condition": "eq",
+              "keyValue": "={{ $('Find silent schedules').item.json.id }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "last_alert_at": "={{ $now.toISO() }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "last_alert_at",
+              "displayName": "last_alert_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "date",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "Every 15 minutes": {
+      "main": [
+        [
+          {
+            "node": "Read schedules",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read schedules": {
+      "main": [
+        [
+          {
+            "node": "Find silent schedules",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find silent schedules": {
+      "main": [
+        [
+          {
+            "node": "Silence alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Silence alert": {
+      "main": [
+        [
+          {
+            "node": "Mark alerted",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true
+  }
+}

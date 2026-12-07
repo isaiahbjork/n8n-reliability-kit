@@ -1,0 +1,545 @@
+{
+  "name": "Kit · Dead letter",
+  "nodes": [
+    {
+      "id": "4781f741-7b26-4ce2-a3f8-db63b1bcfa56",
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "206d03dc-06d6-4f26-ac40-e01d746b7304",
+      "name": "Find the stored delivery",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        280,
+        0
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "kit_keys"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "execution_id",
+              "condition": "eq",
+              "keyValue": "={{ String($('Error Trigger').first().json.execution.id) }}"
+            }
+          ]
+        },
+        "returnAll": true,
+        "orderBy": true,
+        "orderByColumn": "id",
+        "orderByDirection": "ASC"
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "id": "5ce2158d-622e-4eed-a561-ec9044ceef22",
+      "name": "Shape dead letter",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        560,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// ---- lib/deadletter.js (inlined by scripts/build-workflows.mjs; edit the file, not this node)\n// What the error workflow stores for a failed run, and when it emails about it.\n//\n// The Error Trigger gives the failed execution's id, workflow, last node and error, but not its\n// input. The intake stored the input when it claimed the delivery, so the dead letter joins the two:\n// enough to see what failed and to post the same payload again with the same key.\n//\n// Self-contained: inlined into Code nodes by build-workflows.mjs and imported by the tests.\n\nconst INVARIANT_PREFIX = 'Invariant failed';\n\nfunction shapeDeadLetter(trigger, claim) {\n  const exec = trigger.execution ?? {};\n  const err = exec.error ?? {};\n  const message = String(err.message || 'unknown error').slice(0, 2000);\n  const kind = message.startsWith(INVARIANT_PREFIX) ? 'invariant' : 'error';\n  return {\n    workflow: trigger.workflow?.name ?? 'unknown workflow',\n    workflow_id: String(trigger.workflow?.id ?? ''),\n    node: err.node?.name || exec.lastNodeExecuted || '',\n    error: message,\n    kind,\n    execution_id: String(exec.id ?? ''),\n    key: claim?.key ?? '',\n    claim_id: claim?.id ?? null,\n    payload: claim?.payload ?? '',\n    headers: claim?.headers ?? '',\n    webhook: claim?.webhook ?? '',\n    // A failed invariant fails the same way on replay until a person fixes the source record.\n    replayable: Boolean(claim?.payload) && kind === 'error',\n    status: 'open',\n  };\n}\n\n// One email per workflow and node per window; everything else waits for the digest.\nfunction shouldAlert(recent, dl, now = Date.now(), windowMs = 15 * 60 * 1000) {\n  return !recent.some(\n    (r) => r.alerted && r.workflow === dl.workflow && r.node === dl.node && now - Date.parse(r.createdAt) < windowMs,\n  );\n}\n\nconst esc = (s) => String(s ?? '').replace(/[&<>\"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;' })[c]);\n\nfunction alertEmail(dl, { n8nBase = '', replayUrl = '' } = {}) {\n  const what = dl.kind === 'invariant' ? 'stopped before changing anything' : 'failed after its retries';\n  const subject = `[n8n] ${dl.workflow} ${what} at \"${dl.node}\"`;\n  const next =\n    dl.kind === 'invariant'\n      ? 'Fix the source record, then replay it. Nothing was written to the CRM.'\n      : dl.replayable\n        ? `Replay it once the cause is fixed: POST ${replayUrl} with {\"ids\":[${dl.id ?? '\"<id>\"'}]}. The replay keeps its original key, so it cannot create a second record.`\n        : 'There is no stored payload for this run, so it cannot be replayed. Open the execution to see its input.';\n  const execLink = n8nBase && dl.workflow_id && dl.execution_id ? `${n8nBase}/workflow/${dl.workflow_id}/executions/${dl.execution_id}` : '';\n  const row = (k, v) =>\n    `<tr><td style=\"padding:6px 12px 6px 0;color:#667;vertical-align:top;white-space:nowrap\">${k}</td><td style=\"padding:6px 0;color:#111\">${v}</td></tr>`;\n  const html = `<div style=\"font:14px/1.5 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;max-width:620px;color:#111\">\n<p style=\"margin:0 0 4px;font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:${dl.kind === 'invariant' ? '#9a5b00' : '#b42318'}\">${dl.kind === 'invariant' ? 'Held for a person' : 'Dead letter'}</p>\n<h2 style=\"margin:0 0 14px;font-size:20px;font-weight:600\">${esc(dl.workflow)} ${what}</h2>\n<table style=\"border-collapse:collapse;font-size:14px\">\n${row('Node', esc(dl.node))}\n${row('Error', `<code style=\"font-size:13px\">${esc(dl.error)}</code>`)}\n${row('Key', `<code style=\"font-size:13px\">${esc(dl.key) || '(none)'}</code>`)}\n${row('Execution', execLink ? `<a href=\"${esc(execLink)}\">#${esc(dl.execution_id)}</a>` : '#' + esc(dl.execution_id))}\n</table>\n<p style=\"margin:16px 0 0\">${esc(next)}</p>\n<p style=\"margin:16px 0 0;color:#667;font-size:12px\">More failures at this node in the next 15 minutes go to the daily digest instead of your inbox.</p>\n</div>`;\n  const text = `${dl.workflow} ${what} at \"${dl.node}\"\\nError: ${dl.error}\\nKey: ${dl.key || '(none)'}\\nExecution: ${execLink || dl.execution_id}\\n\\n${next}\\n`;\n  return { subject, html, text };\n}\n\n// ---- this node\nconst t = $('Error Trigger').first().json;\nconst rows = $input.all().map((i) => i.json).filter((r) => r.id !== undefined);\nconst claim = rows.filter((r) => r.scope !== 'lock').sort((a, b) => a.id - b.id)[0] ?? null;\nreturn [{ json: shapeDeadLetter(t, claim) }];\n"
+      }
+    },
+    {
+      "id": "64fdc672-31fe-47de-afff-d11561d3180b",
+      "name": "Mark delivery failed",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        840,
+        0
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "kit_keys"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "execution_id",
+              "condition": "eq",
+              "keyValue": "={{ String($('Error Trigger').first().json.execution.id) }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "status": "failed"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "alwaysOutputData": true,
+      "executeOnce": true
+    },
+    {
+      "id": "5ebdd179-83f6-45a3-af87-509e7cfd9c4b",
+      "name": "Store dead letter",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1120,
+        0
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "insert",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "kit_dead_letters"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "workflow": "={{ $('Shape dead letter').first().json.workflow }}",
+            "workflow_id": "={{ $('Shape dead letter').first().json.workflow_id }}",
+            "node": "={{ $('Shape dead letter').first().json.node }}",
+            "error": "={{ $('Shape dead letter').first().json.error }}",
+            "kind": "={{ $('Shape dead letter').first().json.kind }}",
+            "execution_id": "={{ $('Shape dead letter').first().json.execution_id }}",
+            "key": "={{ $('Shape dead letter').first().json.key }}",
+            "payload": "={{ $('Shape dead letter').first().json.payload }}",
+            "headers": "={{ $('Shape dead letter').first().json.headers }}",
+            "webhook": "={{ $('Shape dead letter').first().json.webhook }}",
+            "replayable": "={{ $('Shape dead letter').first().json.replayable }}",
+            "status": "={{ $('Shape dead letter').first().json.status }}",
+            "alerted": false,
+            "replay_note": ""
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "workflow",
+              "displayName": "workflow",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "workflow_id",
+              "displayName": "workflow_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "node",
+              "displayName": "node",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "error",
+              "displayName": "error",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "kind",
+              "displayName": "kind",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "execution_id",
+              "displayName": "execution_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "key",
+              "displayName": "key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "payload",
+              "displayName": "payload",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "headers",
+              "displayName": "headers",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "webhook",
+              "displayName": "webhook",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "replayable",
+              "displayName": "replayable",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "alerted",
+              "displayName": "alerted",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "replay_note",
+              "displayName": "replay_note",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "executeOnce": true
+    },
+    {
+      "id": "8891dd67-e13d-4c5c-aaf1-00838c3ee913",
+      "name": "Recent alerts here",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1400,
+        0
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "kit_dead_letters"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "workflow",
+              "condition": "eq",
+              "keyValue": "={{ $('Store dead letter').first().json.workflow }}"
+            },
+            {
+              "keyName": "node",
+              "condition": "eq",
+              "keyValue": "={{ $('Store dead letter').first().json.node }}"
+            },
+            {
+              "keyName": "alerted",
+              "condition": "eq",
+              "keyValue": "={{ true }}"
+            }
+          ]
+        },
+        "returnAll": true,
+        "orderBy": true,
+        "orderByColumn": "id",
+        "orderByDirection": "ASC"
+      },
+      "alwaysOutputData": true,
+      "executeOnce": true
+    },
+    {
+      "id": "5b1ef807-cc8f-4e82-ade4-8cff10c1068a",
+      "name": "One email per window",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1680,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// ---- lib/deadletter.js (inlined by scripts/build-workflows.mjs; edit the file, not this node)\n// What the error workflow stores for a failed run, and when it emails about it.\n//\n// The Error Trigger gives the failed execution's id, workflow, last node and error, but not its\n// input. The intake stored the input when it claimed the delivery, so the dead letter joins the two:\n// enough to see what failed and to post the same payload again with the same key.\n//\n// Self-contained: inlined into Code nodes by build-workflows.mjs and imported by the tests.\n\nconst INVARIANT_PREFIX = 'Invariant failed';\n\nfunction shapeDeadLetter(trigger, claim) {\n  const exec = trigger.execution ?? {};\n  const err = exec.error ?? {};\n  const message = String(err.message || 'unknown error').slice(0, 2000);\n  const kind = message.startsWith(INVARIANT_PREFIX) ? 'invariant' : 'error';\n  return {\n    workflow: trigger.workflow?.name ?? 'unknown workflow',\n    workflow_id: String(trigger.workflow?.id ?? ''),\n    node: err.node?.name || exec.lastNodeExecuted || '',\n    error: message,\n    kind,\n    execution_id: String(exec.id ?? ''),\n    key: claim?.key ?? '',\n    claim_id: claim?.id ?? null,\n    payload: claim?.payload ?? '',\n    headers: claim?.headers ?? '',\n    webhook: claim?.webhook ?? '',\n    // A failed invariant fails the same way on replay until a person fixes the source record.\n    replayable: Boolean(claim?.payload) && kind === 'error',\n    status: 'open',\n  };\n}\n\n// One email per workflow and node per window; everything else waits for the digest.\nfunction shouldAlert(recent, dl, now = Date.now(), windowMs = 15 * 60 * 1000) {\n  return !recent.some(\n    (r) => r.alerted && r.workflow === dl.workflow && r.node === dl.node && now - Date.parse(r.createdAt) < windowMs,\n  );\n}\n\nconst esc = (s) => String(s ?? '').replace(/[&<>\"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;' })[c]);\n\nfunction alertEmail(dl, { n8nBase = '', replayUrl = '' } = {}) {\n  const what = dl.kind === 'invariant' ? 'stopped before changing anything' : 'failed after its retries';\n  const subject = `[n8n] ${dl.workflow} ${what} at \"${dl.node}\"`;\n  const next =\n    dl.kind === 'invariant'\n      ? 'Fix the source record, then replay it. Nothing was written to the CRM.'\n      : dl.replayable\n        ? `Replay it once the cause is fixed: POST ${replayUrl} with {\"ids\":[${dl.id ?? '\"<id>\"'}]}. The replay keeps its original key, so it cannot create a second record.`\n        : 'There is no stored payload for this run, so it cannot be replayed. Open the execution to see its input.';\n  const execLink = n8nBase && dl.workflow_id && dl.execution_id ? `${n8nBase}/workflow/${dl.workflow_id}/executions/${dl.execution_id}` : '';\n  const row = (k, v) =>\n    `<tr><td style=\"padding:6px 12px 6px 0;color:#667;vertical-align:top;white-space:nowrap\">${k}</td><td style=\"padding:6px 0;color:#111\">${v}</td></tr>`;\n  const html = `<div style=\"font:14px/1.5 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;max-width:620px;color:#111\">\n<p style=\"margin:0 0 4px;font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:${dl.kind === 'invariant' ? '#9a5b00' : '#b42318'}\">${dl.kind === 'invariant' ? 'Held for a person' : 'Dead letter'}</p>\n<h2 style=\"margin:0 0 14px;font-size:20px;font-weight:600\">${esc(dl.workflow)} ${what}</h2>\n<table style=\"border-collapse:collapse;font-size:14px\">\n${row('Node', esc(dl.node))}\n${row('Error', `<code style=\"font-size:13px\">${esc(dl.error)}</code>`)}\n${row('Key', `<code style=\"font-size:13px\">${esc(dl.key) || '(none)'}</code>`)}\n${row('Execution', execLink ? `<a href=\"${esc(execLink)}\">#${esc(dl.execution_id)}</a>` : '#' + esc(dl.execution_id))}\n</table>\n<p style=\"margin:16px 0 0\">${esc(next)}</p>\n<p style=\"margin:16px 0 0;color:#667;font-size:12px\">More failures at this node in the next 15 minutes go to the daily digest instead of your inbox.</p>\n</div>`;\n  const text = `${dl.workflow} ${what} at \"${dl.node}\"\\nError: ${dl.error}\\nKey: ${dl.key || '(none)'}\\nExecution: ${execLink || dl.execution_id}\\n\\n${next}\\n`;\n  return { subject, html, text };\n}\n\n// ---- this node\nconst dl = $('Store dead letter').first().json;\nconst recent = $input.all().map((i) => i.json).filter((r) => r.id !== undefined);\nif (!shouldAlert(recent, dl)) return [];\nconst replayUrl = ($env.KIT_PUBLIC_BASE || 'http://localhost:5678') + '/webhook/kit-replay';\nreturn [{ json: { id: dl.id, ...alertEmail(dl, { n8nBase: $env.KIT_PUBLIC_BASE || '', replayUrl }) } }];\n"
+      }
+    },
+    {
+      "id": "470b2580-fb17-463d-ad3d-bd5e93ffcc5f",
+      "name": "Alert email",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        1960,
+        0
+      ],
+      "parameters": {
+        "fromEmail": "={{ $env.KIT_ALERT_FROM }}",
+        "toEmail": "={{ $env.KIT_ALERT_TO }}",
+        "subject": "={{ $json.subject }}",
+        "emailFormat": "both",
+        "text": "={{ $json.text }}",
+        "html": "={{ $json.html }}",
+        "options": {
+          "appendAttribution": false
+        }
+      }
+    },
+    {
+      "id": "e37a5fff-65a2-442e-ad1a-ff184817662a",
+      "name": "Mark alerted",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        2240,
+        0
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "kit_dead_letters"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "id",
+              "condition": "eq",
+              "keyValue": "={{ $('One email per window').first().json.id }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "alerted": true
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "alerted",
+              "displayName": "alerted",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "389eb40d-b191-456b-a844-f1073e0040c4",
+      "name": "Note: Dead letters",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        168,
+        -440.00000000000006
+      ],
+      "parameters": {
+        "content": "## Dead letters\nSet this as the **error workflow** of every workflow that uses the intake.\n\nThe Error Trigger knows which execution failed but not its input; the intake stored the input under that execution id. Together they are enough to replay the run with its original key.\n\nAt most one email per workflow and node every 15 minutes; the rest wait for the digest.",
+        "width": 760,
+        "height": 260,
+        "color": 7
+      }
+    }
+  ],
+  "connections": {
+    "Error Trigger": {
+      "main": [
+        [
+          {
+            "node": "Find the stored delivery",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find the stored delivery": {
+      "main": [
+        [
+          {
+            "node": "Shape dead letter",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Shape dead letter": {
+      "main": [
+        [
+          {
+            "node": "Mark delivery failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark delivery failed": {
+      "main": [
+        [
+          {
+            "node": "Store dead letter",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Store dead letter": {
+      "main": [
+        [
+          {
+            "node": "Recent alerts here",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Recent alerts here": {
+      "main": [
+        [
+          {
+            "node": "One email per window",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "One email per window": {
+      "main": [
+        [
+          {
+            "node": "Alert email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Alert email": {
+      "main": [
+        [
+          {
+            "node": "Mark alerted",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true
+  }
+}

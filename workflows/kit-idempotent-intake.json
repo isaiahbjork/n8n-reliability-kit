@@ -1,0 +1,491 @@
+{
+  "name": "Kit · Idempotent intake",
+  "nodes": [
+    {
+      "id": "1f1bea6f-388f-4580-afa7-6aedc5050feb",
+      "name": "When called by another workflow",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "inputSource": "passthrough"
+      }
+    },
+    {
+      "id": "72797d3b-4fcb-4128-ac3c-fcabb9633770",
+      "name": "Derive key",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        280,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// ---- lib/key.js (inlined by scripts/build-workflows.mjs; edit the file, not this node)\n// Which idempotency key a delivery gets.\n//\n// In order of preference:\n//   1. the provider's own event id (Stripe `id`, Shopify `X-Shopify-Event-Id`, a form's `submission_id`)\n//   2. an `Idempotency-Key` header sent by the caller\n//   3. a SHA-256 of the payload in canonical form (object keys sorted, strings trimmed and\n//      whitespace collapsed), minus fields that change on every retry (`ignore`)\n//\n// Self-contained on purpose: build-workflows.mjs inlines this file into a Code node, and the unit\n// tests import it as is. Hashing is passed in (`sha256`) so the same code runs in both places.\n\nfunction canonicalJson(value) {\n  if (value === null || value === undefined) return 'null';\n  if (typeof value === 'string') return JSON.stringify(value.trim().replace(/\\s+/g, ' '));\n  if (typeof value === 'number' || typeof value === 'boolean') return JSON.stringify(value);\n  if (Array.isArray(value)) return '[' + value.map(canonicalJson).join(',') + ']';\n  if (typeof value === 'object') {\n    const keys = Object.keys(value).filter((k) => value[k] !== undefined).sort();\n    return '{' + keys.map((k) => JSON.stringify(k) + ':' + canonicalJson(value[k])).join(',') + '}';\n  }\n  return JSON.stringify(String(value));\n}\n\nfunction readPath(obj, path) {\n  if (!path) return undefined;\n  let cur = obj;\n  for (const part of String(path).split('.')) {\n    if (cur === null || typeof cur !== 'object') return undefined;\n    cur = cur[part];\n  }\n  return cur;\n}\n\nfunction headerValue(headers, name) {\n  if (!headers) return undefined;\n  const want = name.toLowerCase();\n  for (const [k, v] of Object.entries(headers)) if (k.toLowerCase() === want) return Array.isArray(v) ? v[0] : v;\n  return undefined;\n}\n\nfunction withoutFields(body, ignore) {\n  if (!ignore?.length || body === null || typeof body !== 'object' || Array.isArray(body)) return body;\n  const out = { ...body };\n  for (const f of ignore) delete out[f];\n  return out;\n}\n\nfunction deriveKey({ body, headers, eventIdPath, eventIdHeader, ignore = [] }, sha256) {\n  const fromBody = readPath(body, eventIdPath);\n  if (fromBody !== undefined && fromBody !== null && String(fromBody).trim() !== '') {\n    return { key: 'evt:' + String(fromBody).trim(), source: 'event_id' };\n  }\n  const fromEventHeader = eventIdHeader ? headerValue(headers, eventIdHeader) : undefined;\n  if (fromEventHeader && String(fromEventHeader).trim() !== '') {\n    return { key: 'evt:' + String(fromEventHeader).trim(), source: 'event_id' };\n  }\n  const header = headerValue(headers, 'idempotency-key');\n  if (header && String(header).trim() !== '') {\n    const v = String(header).trim();\n    // A replay re-sends the key it was first stored under, prefix included.\n    return { key: /^(evt|hdr|sha256):/.test(v) ? v : 'hdr:' + v, source: 'header' };\n  }\n  if (typeof sha256 !== 'function') throw new Error('deriveKey needs a sha256 function to hash the payload');\n  return { key: 'sha256:' + sha256(canonicalJson(withoutFields(body, ignore))), source: 'payload_hash' };\n}\n\n// ---- this node\n// Input: { body, headers, webhook, execution_id, scope, key: { eventIdPath, eventIdHeader, ignore } }\nconst crypto = require('crypto');\nconst sha256 = (s) => crypto.createHash('sha256').update(s).digest('hex');\n// Headers worth keeping for a replay. Auth headers and proxy headers are never stored.\nconst keep = (k) => /^(content-type|user-agent|idempotency-key|x-(?!forwarded|real-ip)[a-z0-9-]+)$/.test(k.toLowerCase());\nconst d = $input.first().json;\nconst cfg = d.key ?? {};\nconst k = deriveKey({ body: d.body, headers: d.headers, eventIdPath: cfg.eventIdPath, eventIdHeader: cfg.eventIdHeader, ignore: cfg.ignore }, sha256);\nconst headers = Object.fromEntries(Object.entries(d.headers ?? {}).filter(([name]) => keep(name)));\nreturn [{ json: {\n  key: k.key,\n  key_source: k.source,\n  scope: d.scope || 'default',\n  execution_id: String(d.execution_id ?? ''),\n  webhook: d.webhook ?? '',\n  payload: JSON.stringify(d.body ?? null),\n  headers: JSON.stringify(headers),\n  received_at: new Date().toISOString(),\n} }];\n"
+      }
+    },
+    {
+      "id": "233deacf-d8d7-4b81-a9dc-d01ac5b774b6",
+      "name": "Claim key",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        560,
+        0
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "insert",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "kit_keys"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "key": "={{ $json.key }}",
+            "scope": "={{ $json.scope }}",
+            "status": "received",
+            "execution_id": "={{ $json.execution_id }}",
+            "webhook": "={{ $json.webhook }}",
+            "payload": "={{ $json.payload }}",
+            "headers": "={{ $json.headers }}",
+            "received_at": "={{ $json.received_at }}",
+            "result": ""
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "key",
+              "displayName": "key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "scope",
+              "displayName": "scope",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "execution_id",
+              "displayName": "execution_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "webhook",
+              "displayName": "webhook",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "payload",
+              "displayName": "payload",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "headers",
+              "displayName": "headers",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "received_at",
+              "displayName": "received_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "date",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "result",
+              "displayName": "result",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "be41337b-2763-4d00-ab4f-df3229cc9aa1",
+      "name": "Read claims for this key",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        840,
+        0
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "kit_keys"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "key",
+              "condition": "eq",
+              "keyValue": "={{ $json.key }}"
+            }
+          ]
+        },
+        "returnAll": true,
+        "orderBy": true,
+        "orderByColumn": "id",
+        "orderByDirection": "ASC"
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "id": "4f69e86e-ab4a-4062-a7ed-4514c24e4d13",
+      "name": "Decide",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1120,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// ---- lib/claim.js (inlined by scripts/build-workflows.mjs; edit the file, not this node)\n// Which delivery of a key gets to run.\n//\n// n8n Data Tables have no unique index, so a delivery cannot \"insert if absent\". Instead every\n// delivery inserts a claim row first and then reads all rows for its key. SQLite hands out ids in\n// insert order, so every reader sees the same order and the lowest live id wins. Rows that failed\n// (sent to the dead-letter table) or lost an earlier claim are not live, which is what lets a replay\n// of a failed delivery run again while ordinary retries stay blocked.\n//\n// Self-contained: build-workflows.mjs inlines this file into a Code node; the tests import it.\n\nconst NOT_LIVE = ['failed', 'duplicate'];\n\nfunction decideClaim(rows, myId) {\n  const mine = rows.find((r) => r.id === myId);\n  if (!mine) throw new Error(`claim row ${myId} is missing from the rows read back for its key`);\n  const live = rows.filter((r) => !NOT_LIVE.includes(r.status)).sort((a, b) => a.id - b.id);\n  const first = live[0];\n  const won = first.id === myId;\n  return {\n    won,\n    duplicate: !won,\n    deliveries: rows.length,\n    first: won\n      ? null\n      : { claim_id: first.id, status: first.status, received_at: first.received_at, result: parseResult(first.result) },\n  };\n}\n\nfunction parseResult(text) {\n  if (!text) return null;\n  try {\n    return JSON.parse(text);\n  } catch {\n    return text;\n  }\n}\n\n// ---- this node\nconst mine = $('Claim key').first().json;\nconst rows = $input.all().map((i) => i.json).filter((r) => r.id !== undefined);\nconst d = decideClaim(rows, mine.id);\nreturn [{ json: {\n  key: mine.key,\n  key_source: $('Derive key').first().json.key_source,\n  claim_id: mine.id,\n  duplicate: d.duplicate,\n  deliveries: d.deliveries,\n  first: d.first,\n} }];\n"
+      }
+    },
+    {
+      "id": "bbb170b2-64b6-46b8-aeb4-1a2e87dca2bf",
+      "name": "Seen before?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1400,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "f3d71161-832c-47d7-a54d-d6d985f87721",
+              "leftValue": "={{ $json.duplicate }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "25aae6dc-61bb-45e2-a3ae-7a0d4cc723b8",
+      "name": "Mark duplicate",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1680,
+        -200
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "kit_keys"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "id",
+              "condition": "eq",
+              "keyValue": "={{ $('Decide').first().json.claim_id }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "status": "duplicate"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "ab7ae919-72c5-4613-ae94-119b3cf23c1d",
+      "name": "Mark processing",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1680,
+        200
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "kit_keys"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "id",
+              "condition": "eq",
+              "keyValue": "={{ $('Decide').first().json.claim_id }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "status": "processing"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "dbd1a959-d4aa-4054-ae49-384db81149eb",
+      "name": "Return duplicate",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1960,
+        -200
+      ],
+      "parameters": {
+        "jsCode": "return [{ json: $('Decide').first().json }];"
+      }
+    },
+    {
+      "id": "959411cf-fa33-4cf4-ab9f-d7a941da06e9",
+      "name": "Return claim",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1960,
+        200
+      ],
+      "parameters": {
+        "jsCode": "return [{ json: $('Decide').first().json }];"
+      }
+    },
+    {
+      "id": "9de33c72-8dff-4edb-a209-2ea186c8b875",
+      "name": "Note: Idempotent intake",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        280,
+        -459.99999999999994
+      ],
+      "parameters": {
+        "content": "## Idempotent intake\nCall this first, right after the Webhook.\n\n**Key**: the provider's event id, else an `Idempotency-Key` header, else a SHA-256 of the normalized payload.\n\n**Claim**: Data Tables have no unique index, so every delivery inserts a row and reads back all rows for its key. The lowest live id wins; every reader sees the same order.\n\nReturns `duplicate: true` with the first delivery's status and result, or `duplicate: false` with a `claim_id` the caller marks done.",
+        "width": 720,
+        "height": 300,
+        "color": 7
+      }
+    }
+  ],
+  "connections": {
+    "When called by another workflow": {
+      "main": [
+        [
+          {
+            "node": "Derive key",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Derive key": {
+      "main": [
+        [
+          {
+            "node": "Claim key",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claim key": {
+      "main": [
+        [
+          {
+            "node": "Read claims for this key",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read claims for this key": {
+      "main": [
+        [
+          {
+            "node": "Decide",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Decide": {
+      "main": [
+        [
+          {
+            "node": "Seen before?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Seen before?": {
+      "main": [
+        [
+          {
+            "node": "Mark duplicate",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Mark processing",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark duplicate": {
+      "main": [
+        [
+          {
+            "node": "Return duplicate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark processing": {
+      "main": [
+        [
+          {
+            "node": "Return claim",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true
+  }
+}

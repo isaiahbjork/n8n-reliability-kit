@@ -1,0 +1,106 @@
+{
+  "name": "Example · Form to CRM (typical build)",
+  "nodes": [
+    {
+      "id": "bb2ef391-62a1-4860-a754-5ec2fcaa1710",
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "form-typical",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "webhookId": "b11bd17c-0960-4e88-a931-a47e3b229bee"
+    },
+    {
+      "id": "69adade8-09e0-430a-ac72-92cedc58609e",
+      "name": "Create contact",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        280,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.KIT_CRM_TYPICAL_BASE }}/crm/v3/objects/contacts",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ properties: { email: $('Webhook').item.json.body.email, phone: $('Webhook').item.json.body.phone, firstname: $('Webhook').item.json.body.name.split(' ')[0], lastname: $('Webhook').item.json.body.name.split(' ').slice(1).join(' '), company: $('Webhook').item.json.body.company } }) }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "3c889c0b-e76d-4f43-af9f-9da1de6d200b",
+      "name": "Create deal",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        560,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.KIT_CRM_TYPICAL_BASE }}/crm/v3/objects/deals",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ properties: { dealname: ($('Webhook').item.json.body.workshop || 'Workshop') + ' · ' + ($('Webhook').item.json.body.company || $('Webhook').item.json.body.name) + ' · ' + $('Webhook').item.json.body.seats + ' seats', amount: ($('Webhook').item.json.body.amount_paid_cents / 100).toFixed(2), dealstage: 'closedwon', contact_email: $('Webhook').item.json.body.email, submitted_at: $('Webhook').item.json.body.submitted_at } }) }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "07c23e80-9695-4f2d-a25b-467801749dbc",
+      "name": "Note: The typical build",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        -300
+      ],
+      "parameters": {
+        "content": "## The typical build\nWebhook → create contact → create deal. The way most first versions look, in n8n or as a Zap. No key, no lookup, no retries, no error workflow.\n\nIt gets the same traffic as the kit in `npm run chaos`.",
+        "width": 560,
+        "height": 200,
+        "color": 7
+      }
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Create contact",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create contact": {
+      "main": [
+        [
+          {
+            "node": "Create deal",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true
+  }
+}

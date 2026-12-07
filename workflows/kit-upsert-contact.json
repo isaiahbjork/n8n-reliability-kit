@@ -1,0 +1,776 @@
+{
+  "name": "Kit · Upsert contact",
+  "nodes": [
+    {
+      "id": "e30e5eef-054a-4170-a609-c78120196c7f",
+      "name": "When called by another workflow",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "inputSource": "passthrough"
+      }
+    },
+    {
+      "id": "47cc0d07-7e3f-46ae-abb6-6094a111e20a",
+      "name": "Normalize",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        280,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// ---- lib/contact.js (inlined by scripts/build-workflows.mjs; edit the file, not this node)\n// Contact matching for \"upsert, never blind create\".\n//\n// Match on normalized email first, then on phone in E.164. An incoming record only overwrites a\n// field when it is at least as new as the last event that wrote the contact, so a late retry of an\n// old form can't undo a newer one. Older records may still fill fields that are empty.\n//\n// Self-contained: inlined into Code nodes by build-workflows.mjs and imported by the tests.\n\nconst FIELDS = ['email', 'phone', 'firstname', 'lastname', 'company'];\n\nfunction normalizeEmail(value) {\n  const email = String(value ?? '').trim().toLowerCase();\n  return /^[^@\\s]+@[^@\\s]+\\.[a-z]{2,}$/.test(email) ? email : '';\n}\n\n// US/Canada numbers by default; anything already written with a + is kept if it has 8-15 digits.\nfunction normalizePhone(value) {\n  const raw = String(value ?? '').trim();\n  const digits = raw.replace(/\\D/g, '');\n  if (raw.startsWith('+')) return digits.length >= 8 && digits.length <= 15 ? '+' + digits : '';\n  if (digits.length === 10) return '+1' + digits;\n  if (digits.length === 11 && digits.startsWith('1')) return '+' + digits;\n  return '';\n}\n\nconst clean = (s) => String(s ?? '').replace(/\\s+/g, ' ').trim();\nconst title = (s) => clean(s).toLowerCase().replace(/(^|[\\s'-])\\p{L}/gu, (c) => c.toUpperCase());\n\nfunction normalizeContact(input) {\n  const contact = {\n    email: normalizeEmail(input.email),\n    phone: normalizePhone(input.phone),\n    firstname: title(input.firstname ?? input.first_name),\n    lastname: title(input.lastname ?? input.last_name),\n    company: clean(input.company),\n    event_at: new Date(input.event_at ?? input.submitted_at ?? Date.now()).toISOString(),\n  };\n  if (!contact.email && !contact.phone) throw new Error('contact has neither a valid email nor a valid phone');\n  return contact;\n}\n\n// The key two deliveries for the same person would both try to create under.\nfunction createLockKey(contact) {\n  return 'create:' + (contact.email || contact.phone);\n}\n\n// What to PATCH on an existing CRM contact. Returns { patch, stale } where an empty patch means\n// nothing to write.\nfunction planUpdate(existingProps, contact) {\n  const last = existingProps.kit_last_event_at ? Date.parse(existingProps.kit_last_event_at) : -Infinity;\n  const at = Date.parse(contact.event_at);\n  const stale = at < last;\n  const patch = {};\n  for (const f of FIELDS) {\n    const next = contact[f];\n    if (!next) continue;\n    const cur = existingProps[f] ?? '';\n    if (stale ? !cur : cur !== next) patch[f] = next;\n  }\n  if (at > last) patch.kit_last_event_at = contact.event_at;\n  return { patch, stale };\n}\n\nfunction createProps(contact) {\n  const props = { kit_last_event_at: contact.event_at };\n  for (const f of FIELDS) if (contact[f]) props[f] = contact[f];\n  return props;\n}\n\n// Several CRM records can already match (duplicates made before the kit was installed). Use the\n// oldest one, the same record a person would keep when merging.\nfunction pickMatch(results) {\n  if (!results?.length) return null;\n  return [...results].sort((a, b) => Number(a.id) - Number(b.id))[0];\n}\n\n// ---- this node\n// Input: { contact: { email, phone, first_name, last_name, company, event_at }, execution_id }\nconst d = $input.first().json;\nconst contact = normalizeContact(d.contact ?? {});\nreturn [{ json: { contact, lock_key: createLockKey(contact), execution_id: String(d.execution_id ?? '') } }];\n"
+      }
+    },
+    {
+      "id": "cb5e8aff-3246-4268-a3e5-3edc3daea962",
+      "name": "Find by email, then phone",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        560,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// ---- lib/retry.js (inlined by scripts/build-workflows.mjs; edit the file, not this node)\n// Outbound calls with backoff.\n//\n// n8n's own \"Retry on fail\" setting retries every error, including a 400 that will never succeed,\n// and waits a fixed interval of at most 5 s. This retries only what can succeed later (network\n// errors, 408, 429 and 5xx), backs off exponentially with jitter, honours Retry-After, and reports\n// how many attempts it took.\n//\n// Self-contained: inlined into Code nodes by build-workflows.mjs and imported by the tests.\n\nfunction isRetryable(status) {\n  if (status === undefined || status === null) return true; // network error, timeout\n  return status === 408 || status === 429 || status >= 500;\n}\n\n// \"Equal jitter\": half the capped exponential delay, plus a random part of the other half.\nfunction backoffDelay(attempt, { baseMs = 500, maxMs = 8000 } = {}, rand = Math.random) {\n  const cap = Math.min(maxMs, baseMs * 2 ** (attempt - 1));\n  return Math.round(cap / 2 + rand() * (cap / 2));\n}\n\nfunction retryAfterMs(headers, now = Date.now()) {\n  if (!headers) return null;\n  const raw = Object.entries(headers).find(([k]) => k.toLowerCase() === 'retry-after')?.[1];\n  if (raw === undefined) return null;\n  const v = String(Array.isArray(raw) ? raw[0] : raw).trim();\n  if (/^\\d+(\\.\\d+)?$/.test(v)) return Math.round(Number(v) * 1000);\n  const at = Date.parse(v);\n  return Number.isNaN(at) ? null : Math.max(0, at - now);\n}\n\nclass RetryError extends Error {\n  constructor(message, details) {\n    super(message);\n    this.name = 'RetryError';\n    this.details = details;\n  }\n}\n\n// doRequest() resolves to { status, headers, body } for any HTTP status and throws only when there\n// was no response at all.\nasync function callWithRetry(doRequest, opts = {}) {\n  const { maxTries = 5, baseMs = 500, maxMs = 8000, label = 'request' } = opts;\n  const sleep = opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));\n  const rand = opts.rand ?? Math.random;\n  const history = [];\n  let waited = 0;\n  for (let attempt = 1; attempt <= maxTries; attempt++) {\n    let res;\n    let error;\n    try {\n      res = await doRequest(attempt);\n    } catch (e) {\n      error = e;\n    }\n    const status = res?.status;\n    history.push(status ?? String(error?.code || error?.message || 'error'));\n    if (res && status < 400) return { ...res, attempts: attempt, waited_ms: waited, history };\n    if (!isRetryable(status) || attempt === maxTries) {\n      const why = res ? `HTTP ${status}` : `${error?.code || 'network error'}: ${error?.message}`;\n      throw new RetryError(`${label} failed after ${attempt} attempt${attempt > 1 ? 's' : ''}: ${why}`, {\n        status: status ?? null,\n        body: res?.body ?? null,\n        attempts: attempt,\n        waited_ms: waited,\n        history,\n        retryable: isRetryable(status),\n      });\n    }\n    const delay = Math.min(maxMs, retryAfterMs(res?.headers) ?? backoffDelay(attempt, { baseMs, maxMs }, rand));\n    waited += delay;\n    await sleep(delay);\n  }\n}\n\n// ---- lib/http.js (inlined by scripts/build-workflows.mjs; edit the file, not this node)\n// The one way the kit's Code nodes call out: through retry.js, with the status and attempts kept.\n//\n// `helpers` is n8n's `this.helpers` inside a Code node (or anything with the same httpRequest).\n// Tokens come from n8n's environment by name (authEnv), so they never appear in execution data.\n//\n// Self-contained apart from retry.js, which build-workflows.mjs inlines alongside it.\n\n\nfunction makeCaller(helpers, { base = '', token = '', retry = {} } = {}) {\n  const root = String(base || '').replace(/\\/+$/, '');\n  const caller = {\n    retries: 0,\n    async call(method, pathOrUrl, body, label) {\n      const url = /^https?:\\/\\//.test(pathOrUrl) ? pathOrUrl : root + pathOrUrl;\n      if (!/^https?:\\/\\//.test(url)) throw new Error(`${label || 'request'}: no base URL configured for ${pathOrUrl}`);\n      const headers = token ? { Authorization: 'Bearer ' + token } : {};\n      const res = await callWithRetry(\n        async () => {\n          const r = await helpers.httpRequest({\n            method,\n            url,\n            body,\n            json: true,\n            headers,\n            returnFullResponse: true,\n            ignoreHttpStatusErrors: true,\n            timeout: 10000,\n          });\n          return { status: r.statusCode, headers: r.headers, body: r.body };\n        },\n        { label: label || `${method} ${url}`, ...retry },\n      );\n      caller.retries += res.attempts - 1;\n      return res;\n    },\n  };\n  return caller;\n}\n\n// ---- lib/contact.js (inlined by scripts/build-workflows.mjs; edit the file, not this node)\n// Contact matching for \"upsert, never blind create\".\n//\n// Match on normalized email first, then on phone in E.164. An incoming record only overwrites a\n// field when it is at least as new as the last event that wrote the contact, so a late retry of an\n// old form can't undo a newer one. Older records may still fill fields that are empty.\n//\n// Self-contained: inlined into Code nodes by build-workflows.mjs and imported by the tests.\n\nconst FIELDS = ['email', 'phone', 'firstname', 'lastname', 'company'];\n\nfunction normalizeEmail(value) {\n  const email = String(value ?? '').trim().toLowerCase();\n  return /^[^@\\s]+@[^@\\s]+\\.[a-z]{2,}$/.test(email) ? email : '';\n}\n\n// US/Canada numbers by default; anything already written with a + is kept if it has 8-15 digits.\nfunction normalizePhone(value) {\n  const raw = String(value ?? '').trim();\n  const digits = raw.replace(/\\D/g, '');\n  if (raw.startsWith('+')) return digits.length >= 8 && digits.length <= 15 ? '+' + digits : '';\n  if (digits.length === 10) return '+1' + digits;\n  if (digits.length === 11 && digits.startsWith('1')) return '+' + digits;\n  return '';\n}\n\nconst clean = (s) => String(s ?? '').replace(/\\s+/g, ' ').trim();\nconst title = (s) => clean(s).toLowerCase().replace(/(^|[\\s'-])\\p{L}/gu, (c) => c.toUpperCase());\n\nfunction normalizeContact(input) {\n  const contact = {\n    email: normalizeEmail(input.email),\n    phone: normalizePhone(input.phone),\n    firstname: title(input.firstname ?? input.first_name),\n    lastname: title(input.lastname ?? input.last_name),\n    company: clean(input.company),\n    event_at: new Date(input.event_at ?? input.submitted_at ?? Date.now()).toISOString(),\n  };\n  if (!contact.email && !contact.phone) throw new Error('contact has neither a valid email nor a valid phone');\n  return contact;\n}\n\n// The key two deliveries for the same person would both try to create under.\nfunction createLockKey(contact) {\n  return 'create:' + (contact.email || contact.phone);\n}\n\n// What to PATCH on an existing CRM contact. Returns { patch, stale } where an empty patch means\n// nothing to write.\nfunction planUpdate(existingProps, contact) {\n  const last = existingProps.kit_last_event_at ? Date.parse(existingProps.kit_last_event_at) : -Infinity;\n  const at = Date.parse(contact.event_at);\n  const stale = at < last;\n  const patch = {};\n  for (const f of FIELDS) {\n    const next = contact[f];\n    if (!next) continue;\n    const cur = existingProps[f] ?? '';\n    if (stale ? !cur : cur !== next) patch[f] = next;\n  }\n  if (at > last) patch.kit_last_event_at = contact.event_at;\n  return { patch, stale };\n}\n\nfunction createProps(contact) {\n  const props = { kit_last_event_at: contact.event_at };\n  for (const f of FIELDS) if (contact[f]) props[f] = contact[f];\n  return props;\n}\n\n// Several CRM records can already match (duplicates made before the kit was installed). Use the\n// oldest one, the same record a person would keep when merging.\nfunction pickMatch(results) {\n  if (!results?.length) return null;\n  return [...results].sort((a, b) => Number(a.id) - Number(b.id))[0];\n}\n\n// ---- this node\nconst crm = makeCaller(this.helpers, { base: $env.KIT_CRM_BASE, token: $env.KIT_CRM_TOKEN });\nconst d = $input.first().json;\nconst c = d.contact;\nconst search = async (prop, value) =>\n  (await crm.call('POST', '/crm/v3/objects/contacts/search', {\n    filterGroups: [{ filters: [{ propertyName: prop, operator: 'EQ', value }] }],\n    properties: [...FIELDS, 'kit_last_event_at'],\n    limit: 10,\n  }, 'search contacts by ' + prop)).body.results;\nlet match = null;\nlet matched_by = null;\nif (c.email) { match = pickMatch(await search('email', c.email)); if (match) matched_by = 'email'; }\nif (!match && c.phone) { match = pickMatch(await search('phone', c.phone)); if (match) matched_by = 'phone'; }\nreturn [{ json: { ...d, match, matched_by, retries: crm.retries } }];\n"
+      }
+    },
+    {
+      "id": "91277343-4f38-4bb9-aee8-37addaa1c8ab",
+      "name": "Found?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        840,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "bcdb945a-ec57-4059-a74b-451ac906c32b",
+              "leftValue": "={{ !!$json.match }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "ce646e89-2b7f-42ce-a825-72a501e7d399",
+      "name": "Claim the create",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1120,
+        200
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "insert",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "kit_keys"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "key": "={{ $('Normalize').first().json.lock_key }}",
+            "scope": "lock",
+            "status": "received",
+            "execution_id": "={{ $('Normalize').first().json.execution_id }}",
+            "webhook": "",
+            "payload": "",
+            "headers": "",
+            "received_at": "={{ $now.toISO() }}",
+            "result": ""
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "key",
+              "displayName": "key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "scope",
+              "displayName": "scope",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "execution_id",
+              "displayName": "execution_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "webhook",
+              "displayName": "webhook",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "payload",
+              "displayName": "payload",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "headers",
+              "displayName": "headers",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "received_at",
+              "displayName": "received_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "date",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "result",
+              "displayName": "result",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "170cd401-48a0-4bce-ab6f-3c63f65b674b",
+      "name": "Read create claims",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1400,
+        200
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "kit_keys"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "key",
+              "condition": "eq",
+              "keyValue": "={{ $json.key }}"
+            }
+          ]
+        },
+        "returnAll": true,
+        "orderBy": true,
+        "orderByColumn": "id",
+        "orderByDirection": "ASC"
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "id": "3fb54109-bcaf-4e97-af2f-96c8b56b98a6",
+      "name": "Decide create",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1680,
+        200
+      ],
+      "parameters": {
+        "jsCode": "// ---- lib/claim.js (inlined by scripts/build-workflows.mjs; edit the file, not this node)\n// Which delivery of a key gets to run.\n//\n// n8n Data Tables have no unique index, so a delivery cannot \"insert if absent\". Instead every\n// delivery inserts a claim row first and then reads all rows for its key. SQLite hands out ids in\n// insert order, so every reader sees the same order and the lowest live id wins. Rows that failed\n// (sent to the dead-letter table) or lost an earlier claim are not live, which is what lets a replay\n// of a failed delivery run again while ordinary retries stay blocked.\n//\n// Self-contained: build-workflows.mjs inlines this file into a Code node; the tests import it.\n\nconst NOT_LIVE = ['failed', 'duplicate'];\n\nfunction decideClaim(rows, myId) {\n  const mine = rows.find((r) => r.id === myId);\n  if (!mine) throw new Error(`claim row ${myId} is missing from the rows read back for its key`);\n  const live = rows.filter((r) => !NOT_LIVE.includes(r.status)).sort((a, b) => a.id - b.id);\n  const first = live[0];\n  const won = first.id === myId;\n  return {\n    won,\n    duplicate: !won,\n    deliveries: rows.length,\n    first: won\n      ? null\n      : { claim_id: first.id, status: first.status, received_at: first.received_at, result: parseResult(first.result) },\n  };\n}\n\nfunction parseResult(text) {\n  if (!text) return null;\n  try {\n    return JSON.parse(text);\n  } catch {\n    return text;\n  }\n}\n\n// ---- this node\n// Two deliveries for one new person can both miss in search (CRM search lags a second or two).\n// Only the first claim creates; the other waits for its contact id and updates that contact.\nconst mine = $('Claim the create').first().json;\nconst rows = $input.all().map((i) => i.json).filter((r) => r.id !== undefined);\nconst d = decideClaim(rows, mine.id);\nreturn [{ json: { claim_id: mine.id, create: d.won, winner: d.first } }];\n"
+      }
+    },
+    {
+      "id": "f537896f-9869-4c8c-ab89-1b5d7d90504c",
+      "name": "Create here?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1960,
+        200
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "820636bb-2ba8-4a0c-ac90-7ff70fd4f206",
+              "leftValue": "={{ $json.create }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "c07ef4e5-a23c-41c7-a487-0aa491b41f8f",
+      "name": "Create contact",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2240,
+        80
+      ],
+      "parameters": {
+        "jsCode": "// ---- lib/retry.js (inlined by scripts/build-workflows.mjs; edit the file, not this node)\n// Outbound calls with backoff.\n//\n// n8n's own \"Retry on fail\" setting retries every error, including a 400 that will never succeed,\n// and waits a fixed interval of at most 5 s. This retries only what can succeed later (network\n// errors, 408, 429 and 5xx), backs off exponentially with jitter, honours Retry-After, and reports\n// how many attempts it took.\n//\n// Self-contained: inlined into Code nodes by build-workflows.mjs and imported by the tests.\n\nfunction isRetryable(status) {\n  if (status === undefined || status === null) return true; // network error, timeout\n  return status === 408 || status === 429 || status >= 500;\n}\n\n// \"Equal jitter\": half the capped exponential delay, plus a random part of the other half.\nfunction backoffDelay(attempt, { baseMs = 500, maxMs = 8000 } = {}, rand = Math.random) {\n  const cap = Math.min(maxMs, baseMs * 2 ** (attempt - 1));\n  return Math.round(cap / 2 + rand() * (cap / 2));\n}\n\nfunction retryAfterMs(headers, now = Date.now()) {\n  if (!headers) return null;\n  const raw = Object.entries(headers).find(([k]) => k.toLowerCase() === 'retry-after')?.[1];\n  if (raw === undefined) return null;\n  const v = String(Array.isArray(raw) ? raw[0] : raw).trim();\n  if (/^\\d+(\\.\\d+)?$/.test(v)) return Math.round(Number(v) * 1000);\n  const at = Date.parse(v);\n  return Number.isNaN(at) ? null : Math.max(0, at - now);\n}\n\nclass RetryError extends Error {\n  constructor(message, details) {\n    super(message);\n    this.name = 'RetryError';\n    this.details = details;\n  }\n}\n\n// doRequest() resolves to { status, headers, body } for any HTTP status and throws only when there\n// was no response at all.\nasync function callWithRetry(doRequest, opts = {}) {\n  const { maxTries = 5, baseMs = 500, maxMs = 8000, label = 'request' } = opts;\n  const sleep = opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));\n  const rand = opts.rand ?? Math.random;\n  const history = [];\n  let waited = 0;\n  for (let attempt = 1; attempt <= maxTries; attempt++) {\n    let res;\n    let error;\n    try {\n      res = await doRequest(attempt);\n    } catch (e) {\n      error = e;\n    }\n    const status = res?.status;\n    history.push(status ?? String(error?.code || error?.message || 'error'));\n    if (res && status < 400) return { ...res, attempts: attempt, waited_ms: waited, history };\n    if (!isRetryable(status) || attempt === maxTries) {\n      const why = res ? `HTTP ${status}` : `${error?.code || 'network error'}: ${error?.message}`;\n      throw new RetryError(`${label} failed after ${attempt} attempt${attempt > 1 ? 's' : ''}: ${why}`, {\n        status: status ?? null,\n        body: res?.body ?? null,\n        attempts: attempt,\n        waited_ms: waited,\n        history,\n        retryable: isRetryable(status),\n      });\n    }\n    const delay = Math.min(maxMs, retryAfterMs(res?.headers) ?? backoffDelay(attempt, { baseMs, maxMs }, rand));\n    waited += delay;\n    await sleep(delay);\n  }\n}\n\n// ---- lib/http.js (inlined by scripts/build-workflows.mjs; edit the file, not this node)\n// The one way the kit's Code nodes call out: through retry.js, with the status and attempts kept.\n//\n// `helpers` is n8n's `this.helpers` inside a Code node (or anything with the same httpRequest).\n// Tokens come from n8n's environment by name (authEnv), so they never appear in execution data.\n//\n// Self-contained apart from retry.js, which build-workflows.mjs inlines alongside it.\n\n\nfunction makeCaller(helpers, { base = '', token = '', retry = {} } = {}) {\n  const root = String(base || '').replace(/\\/+$/, '');\n  const caller = {\n    retries: 0,\n    async call(method, pathOrUrl, body, label) {\n      const url = /^https?:\\/\\//.test(pathOrUrl) ? pathOrUrl : root + pathOrUrl;\n      if (!/^https?:\\/\\//.test(url)) throw new Error(`${label || 'request'}: no base URL configured for ${pathOrUrl}`);\n      const headers = token ? { Authorization: 'Bearer ' + token } : {};\n      const res = await callWithRetry(\n        async () => {\n          const r = await helpers.httpRequest({\n            method,\n            url,\n            body,\n            json: true,\n            headers,\n            returnFullResponse: true,\n            ignoreHttpStatusErrors: true,\n            timeout: 10000,\n          });\n          return { status: r.statusCode, headers: r.headers, body: r.body };\n        },\n        { label: label || `${method} ${url}`, ...retry },\n      );\n      caller.retries += res.attempts - 1;\n      return res;\n    },\n  };\n  return caller;\n}\n\n// ---- lib/contact.js (inlined by scripts/build-workflows.mjs; edit the file, not this node)\n// Contact matching for \"upsert, never blind create\".\n//\n// Match on normalized email first, then on phone in E.164. An incoming record only overwrites a\n// field when it is at least as new as the last event that wrote the contact, so a late retry of an\n// old form can't undo a newer one. Older records may still fill fields that are empty.\n//\n// Self-contained: inlined into Code nodes by build-workflows.mjs and imported by the tests.\n\nconst FIELDS = ['email', 'phone', 'firstname', 'lastname', 'company'];\n\nfunction normalizeEmail(value) {\n  const email = String(value ?? '').trim().toLowerCase();\n  return /^[^@\\s]+@[^@\\s]+\\.[a-z]{2,}$/.test(email) ? email : '';\n}\n\n// US/Canada numbers by default; anything already written with a + is kept if it has 8-15 digits.\nfunction normalizePhone(value) {\n  const raw = String(value ?? '').trim();\n  const digits = raw.replace(/\\D/g, '');\n  if (raw.startsWith('+')) return digits.length >= 8 && digits.length <= 15 ? '+' + digits : '';\n  if (digits.length === 10) return '+1' + digits;\n  if (digits.length === 11 && digits.startsWith('1')) return '+' + digits;\n  return '';\n}\n\nconst clean = (s) => String(s ?? '').replace(/\\s+/g, ' ').trim();\nconst title = (s) => clean(s).toLowerCase().replace(/(^|[\\s'-])\\p{L}/gu, (c) => c.toUpperCase());\n\nfunction normalizeContact(input) {\n  const contact = {\n    email: normalizeEmail(input.email),\n    phone: normalizePhone(input.phone),\n    firstname: title(input.firstname ?? input.first_name),\n    lastname: title(input.lastname ?? input.last_name),\n    company: clean(input.company),\n    event_at: new Date(input.event_at ?? input.submitted_at ?? Date.now()).toISOString(),\n  };\n  if (!contact.email && !contact.phone) throw new Error('contact has neither a valid email nor a valid phone');\n  return contact;\n}\n\n// The key two deliveries for the same person would both try to create under.\nfunction createLockKey(contact) {\n  return 'create:' + (contact.email || contact.phone);\n}\n\n// What to PATCH on an existing CRM contact. Returns { patch, stale } where an empty patch means\n// nothing to write.\nfunction planUpdate(existingProps, contact) {\n  const last = existingProps.kit_last_event_at ? Date.parse(existingProps.kit_last_event_at) : -Infinity;\n  const at = Date.parse(contact.event_at);\n  const stale = at < last;\n  const patch = {};\n  for (const f of FIELDS) {\n    const next = contact[f];\n    if (!next) continue;\n    const cur = existingProps[f] ?? '';\n    if (stale ? !cur : cur !== next) patch[f] = next;\n  }\n  if (at > last) patch.kit_last_event_at = contact.event_at;\n  return { patch, stale };\n}\n\nfunction createProps(contact) {\n  const props = { kit_last_event_at: contact.event_at };\n  for (const f of FIELDS) if (contact[f]) props[f] = contact[f];\n  return props;\n}\n\n// Several CRM records can already match (duplicates made before the kit was installed). Use the\n// oldest one, the same record a person would keep when merging.\nfunction pickMatch(results) {\n  if (!results?.length) return null;\n  return [...results].sort((a, b) => Number(a.id) - Number(b.id))[0];\n}\n\n// ---- this node\nconst crm = makeCaller(this.helpers, { base: $env.KIT_CRM_BASE, token: $env.KIT_CRM_TOKEN });\nconst c = $('Normalize').first().json.contact;\nconst res = await crm.call('POST', '/crm/v3/objects/contacts', { properties: createProps(c) }, 'create contact');\nconst prior = $('Find by email, then phone').first().json.retries;\nreturn [{ json: { contact_id: String(res.body.id), action: 'created', matched_by: null, stale: false, retries: prior + crm.retries } }];\n"
+      }
+    },
+    {
+      "id": "d256a5e1-053b-4411-a797-cc6b6a37ffa4",
+      "name": "Record contact id",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        2520,
+        80
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "kit_keys"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "id",
+              "condition": "eq",
+              "keyValue": "={{ $('Decide create').first().json.claim_id }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "status": "done",
+            "result": "={{ JSON.stringify({ contact_id: $json.contact_id }) }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "result",
+              "displayName": "result",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "f0cd5952-3c88-4269-a110-47c3def9a06c",
+      "name": "Created",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2800,
+        80
+      ],
+      "parameters": {
+        "jsCode": "return [{ json: $('Create contact').first().json }];"
+      }
+    },
+    {
+      "id": "38c04447-9d0d-4d03-aec6-179797c2309b",
+      "name": "Release my claim",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        2240,
+        360
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "kit_keys"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "id",
+              "condition": "eq",
+              "keyValue": "={{ $('Decide create').first().json.claim_id }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "status": "duplicate"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "f1f305b3-2096-4633-a096-ae78bd6dcd96",
+      "name": "Winner done?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2520,
+        360
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "056be88b-e4fa-4392-acfe-b981ffbb8e7d",
+              "leftValue": "={{ $('Decide create').first().json.winner?.status === 'done' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "cc2ffa6e-c43e-4d57-aaa5-90ecc126ece9",
+      "name": "Use its contact",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2800,
+        280
+      ],
+      "parameters": {
+        "jsCode": "return [{ json: { contact_id: $('Decide create').first().json.winner.result.contact_id } }];"
+      }
+    },
+    {
+      "id": "222723be-cb4c-46da-a206-f386f78ad322",
+      "name": "Wait 3 s",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        2800,
+        480
+      ],
+      "parameters": {
+        "resume": "timeInterval",
+        "amount": 3,
+        "unit": "seconds"
+      },
+      "webhookId": "d137e978-26e5-458e-aef0-dba95a78092d"
+    },
+    {
+      "id": "56643923-a380-4e45-a0b3-6e5eb2597178",
+      "name": "Read the winner again",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        3080,
+        480
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "kit_keys"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "id",
+              "condition": "eq",
+              "keyValue": "={{ $('Decide create').first().json.winner.claim_id }}"
+            }
+          ]
+        },
+        "returnAll": true,
+        "orderBy": true,
+        "orderByColumn": "id",
+        "orderByDirection": "ASC"
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "id": "6eb95d56-7d2f-4a86-a48f-44db57bfcfdd",
+      "name": "Its contact id",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3360,
+        480
+      ],
+      "parameters": {
+        "jsCode": "\nconst w = $input.first().json;\nconst id = w.status === 'done' ? JSON.parse(w.result || '{}').contact_id : null;\nif (!id) throw new Error('another delivery is still creating this contact (claim ' + w.id + ', status ' + w.status + '); this run goes to dead letters and can be replayed');\nreturn [{ json: { contact_id: id } }];"
+      }
+    },
+    {
+      "id": "0ce47cbc-e5e0-402d-a7ca-37783b3c7621",
+      "name": "Update existing contact",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3640,
+        -120
+      ],
+      "parameters": {
+        "jsCode": "// ---- lib/retry.js (inlined by scripts/build-workflows.mjs; edit the file, not this node)\n// Outbound calls with backoff.\n//\n// n8n's own \"Retry on fail\" setting retries every error, including a 400 that will never succeed,\n// and waits a fixed interval of at most 5 s. This retries only what can succeed later (network\n// errors, 408, 429 and 5xx), backs off exponentially with jitter, honours Retry-After, and reports\n// how many attempts it took.\n//\n// Self-contained: inlined into Code nodes by build-workflows.mjs and imported by the tests.\n\nfunction isRetryable(status) {\n  if (status === undefined || status === null) return true; // network error, timeout\n  return status === 408 || status === 429 || status >= 500;\n}\n\n// \"Equal jitter\": half the capped exponential delay, plus a random part of the other half.\nfunction backoffDelay(attempt, { baseMs = 500, maxMs = 8000 } = {}, rand = Math.random) {\n  const cap = Math.min(maxMs, baseMs * 2 ** (attempt - 1));\n  return Math.round(cap / 2 + rand() * (cap / 2));\n}\n\nfunction retryAfterMs(headers, now = Date.now()) {\n  if (!headers) return null;\n  const raw = Object.entries(headers).find(([k]) => k.toLowerCase() === 'retry-after')?.[1];\n  if (raw === undefined) return null;\n  const v = String(Array.isArray(raw) ? raw[0] : raw).trim();\n  if (/^\\d+(\\.\\d+)?$/.test(v)) return Math.round(Number(v) * 1000);\n  const at = Date.parse(v);\n  return Number.isNaN(at) ? null : Math.max(0, at - now);\n}\n\nclass RetryError extends Error {\n  constructor(message, details) {\n    super(message);\n    this.name = 'RetryError';\n    this.details = details;\n  }\n}\n\n// doRequest() resolves to { status, headers, body } for any HTTP status and throws only when there\n// was no response at all.\nasync function callWithRetry(doRequest, opts = {}) {\n  const { maxTries = 5, baseMs = 500, maxMs = 8000, label = 'request' } = opts;\n  const sleep = opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));\n  const rand = opts.rand ?? Math.random;\n  const history = [];\n  let waited = 0;\n  for (let attempt = 1; attempt <= maxTries; attempt++) {\n    let res;\n    let error;\n    try {\n      res = await doRequest(attempt);\n    } catch (e) {\n      error = e;\n    }\n    const status = res?.status;\n    history.push(status ?? String(error?.code || error?.message || 'error'));\n    if (res && status < 400) return { ...res, attempts: attempt, waited_ms: waited, history };\n    if (!isRetryable(status) || attempt === maxTries) {\n      const why = res ? `HTTP ${status}` : `${error?.code || 'network error'}: ${error?.message}`;\n      throw new RetryError(`${label} failed after ${attempt} attempt${attempt > 1 ? 's' : ''}: ${why}`, {\n        status: status ?? null,\n        body: res?.body ?? null,\n        attempts: attempt,\n        waited_ms: waited,\n        history,\n        retryable: isRetryable(status),\n      });\n    }\n    const delay = Math.min(maxMs, retryAfterMs(res?.headers) ?? backoffDelay(attempt, { baseMs, maxMs }, rand));\n    waited += delay;\n    await sleep(delay);\n  }\n}\n\n// ---- lib/http.js (inlined by scripts/build-workflows.mjs; edit the file, not this node)\n// The one way the kit's Code nodes call out: through retry.js, with the status and attempts kept.\n//\n// `helpers` is n8n's `this.helpers` inside a Code node (or anything with the same httpRequest).\n// Tokens come from n8n's environment by name (authEnv), so they never appear in execution data.\n//\n// Self-contained apart from retry.js, which build-workflows.mjs inlines alongside it.\n\n\nfunction makeCaller(helpers, { base = '', token = '', retry = {} } = {}) {\n  const root = String(base || '').replace(/\\/+$/, '');\n  const caller = {\n    retries: 0,\n    async call(method, pathOrUrl, body, label) {\n      const url = /^https?:\\/\\//.test(pathOrUrl) ? pathOrUrl : root + pathOrUrl;\n      if (!/^https?:\\/\\//.test(url)) throw new Error(`${label || 'request'}: no base URL configured for ${pathOrUrl}`);\n      const headers = token ? { Authorization: 'Bearer ' + token } : {};\n      const res = await callWithRetry(\n        async () => {\n          const r = await helpers.httpRequest({\n            method,\n            url,\n            body,\n            json: true,\n            headers,\n            returnFullResponse: true,\n            ignoreHttpStatusErrors: true,\n            timeout: 10000,\n          });\n          return { status: r.statusCode, headers: r.headers, body: r.body };\n        },\n        { label: label || `${method} ${url}`, ...retry },\n      );\n      caller.retries += res.attempts - 1;\n      return res;\n    },\n  };\n  return caller;\n}\n\n// ---- lib/contact.js (inlined by scripts/build-workflows.mjs; edit the file, not this node)\n// Contact matching for \"upsert, never blind create\".\n//\n// Match on normalized email first, then on phone in E.164. An incoming record only overwrites a\n// field when it is at least as new as the last event that wrote the contact, so a late retry of an\n// old form can't undo a newer one. Older records may still fill fields that are empty.\n//\n// Self-contained: inlined into Code nodes by build-workflows.mjs and imported by the tests.\n\nconst FIELDS = ['email', 'phone', 'firstname', 'lastname', 'company'];\n\nfunction normalizeEmail(value) {\n  const email = String(value ?? '').trim().toLowerCase();\n  return /^[^@\\s]+@[^@\\s]+\\.[a-z]{2,}$/.test(email) ? email : '';\n}\n\n// US/Canada numbers by default; anything already written with a + is kept if it has 8-15 digits.\nfunction normalizePhone(value) {\n  const raw = String(value ?? '').trim();\n  const digits = raw.replace(/\\D/g, '');\n  if (raw.startsWith('+')) return digits.length >= 8 && digits.length <= 15 ? '+' + digits : '';\n  if (digits.length === 10) return '+1' + digits;\n  if (digits.length === 11 && digits.startsWith('1')) return '+' + digits;\n  return '';\n}\n\nconst clean = (s) => String(s ?? '').replace(/\\s+/g, ' ').trim();\nconst title = (s) => clean(s).toLowerCase().replace(/(^|[\\s'-])\\p{L}/gu, (c) => c.toUpperCase());\n\nfunction normalizeContact(input) {\n  const contact = {\n    email: normalizeEmail(input.email),\n    phone: normalizePhone(input.phone),\n    firstname: title(input.firstname ?? input.first_name),\n    lastname: title(input.lastname ?? input.last_name),\n    company: clean(input.company),\n    event_at: new Date(input.event_at ?? input.submitted_at ?? Date.now()).toISOString(),\n  };\n  if (!contact.email && !contact.phone) throw new Error('contact has neither a valid email nor a valid phone');\n  return contact;\n}\n\n// The key two deliveries for the same person would both try to create under.\nfunction createLockKey(contact) {\n  return 'create:' + (contact.email || contact.phone);\n}\n\n// What to PATCH on an existing CRM contact. Returns { patch, stale } where an empty patch means\n// nothing to write.\nfunction planUpdate(existingProps, contact) {\n  const last = existingProps.kit_last_event_at ? Date.parse(existingProps.kit_last_event_at) : -Infinity;\n  const at = Date.parse(contact.event_at);\n  const stale = at < last;\n  const patch = {};\n  for (const f of FIELDS) {\n    const next = contact[f];\n    if (!next) continue;\n    const cur = existingProps[f] ?? '';\n    if (stale ? !cur : cur !== next) patch[f] = next;\n  }\n  if (at > last) patch.kit_last_event_at = contact.event_at;\n  return { patch, stale };\n}\n\nfunction createProps(contact) {\n  const props = { kit_last_event_at: contact.event_at };\n  for (const f of FIELDS) if (contact[f]) props[f] = contact[f];\n  return props;\n}\n\n// Several CRM records can already match (duplicates made before the kit was installed). Use the\n// oldest one, the same record a person would keep when merging.\nfunction pickMatch(results) {\n  if (!results?.length) return null;\n  return [...results].sort((a, b) => Number(a.id) - Number(b.id))[0];\n}\n\n// ---- this node\nconst crm = makeCaller(this.helpers, { base: $env.KIT_CRM_BASE, token: $env.KIT_CRM_TOKEN });\nconst c = $('Normalize').first().json.contact;\nconst d = $input.first().json;\nlet existing = d.match;\nif (!existing) existing = (await crm.call('GET', '/crm/v3/objects/contacts/' + encodeURIComponent(d.contact_id) + '?properties=' + [...FIELDS, 'kit_last_event_at'].join(','), undefined, 'read contact')).body;\nconst { patch, stale } = planUpdate(existing.properties ?? {}, c);\nif (Object.keys(patch).length) await crm.call('PATCH', '/crm/v3/objects/contacts/' + encodeURIComponent(existing.id), { properties: patch }, 'update contact');\nconst prior = $('Find by email, then phone').first().json.retries;\nconst action = !Object.keys(patch).length ? 'unchanged' : stale ? 'filled blanks (older event)' : 'updated';\nreturn [{ json: { contact_id: String(existing.id), action, matched_by: d.matched_by ?? 'create claim', stale, retries: prior + crm.retries } }];\n"
+      }
+    },
+    {
+      "id": "880ebcdb-837a-4c3e-aab9-d36a99e80aea",
+      "name": "Note: Upsert, never blind create",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        280,
+        -420
+      ],
+      "parameters": {
+        "content": "## Upsert, never blind create\nMatch on normalized email, then phone (E.164). An older event never overwrites a newer one; it can only fill blanks.\n\nTwo deliveries for one **new** person can both miss in search, because CRM search lags. Only the first to claim the create makes the contact; the other uses its id.",
+        "width": 760,
+        "height": 240,
+        "color": 7
+      }
+    }
+  ],
+  "connections": {
+    "When called by another workflow": {
+      "main": [
+        [
+          {
+            "node": "Normalize",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize": {
+      "main": [
+        [
+          {
+            "node": "Find by email, then phone",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find by email, then phone": {
+      "main": [
+        [
+          {
+            "node": "Found?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Found?": {
+      "main": [
+        [
+          {
+            "node": "Update existing contact",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Claim the create",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claim the create": {
+      "main": [
+        [
+          {
+            "node": "Read create claims",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read create claims": {
+      "main": [
+        [
+          {
+            "node": "Decide create",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Decide create": {
+      "main": [
+        [
+          {
+            "node": "Create here?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create here?": {
+      "main": [
+        [
+          {
+            "node": "Create contact",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Release my claim",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create contact": {
+      "main": [
+        [
+          {
+            "node": "Record contact id",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record contact id": {
+      "main": [
+        [
+          {
+            "node": "Created",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Release my claim": {
+      "main": [
+        [
+          {
+            "node": "Winner done?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Winner done?": {
+      "main": [
+        [
+          {
+            "node": "Use its contact",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Wait 3 s",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Use its contact": {
+      "main": [
+        [
+          {
+            "node": "Update existing contact",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait 3 s": {
+      "main": [
+        [
+          {
+            "node": "Read the winner again",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read the winner again": {
+      "main": [
+        [
+          {
+            "node": "Its contact id",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Its contact id": {
+      "main": [
+        [
+          {
+            "node": "Update existing contact",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true
+  }
+}

@@ -1,0 +1,145 @@
+{
+  "name": "Example · Nightly CRM sync",
+  "nodes": [
+    {
+      "id": "0c183745-598e-4a1e-a662-cac69b85f7e8",
+      "name": "Every night at 02:00",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 2 * * *"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ad345818-ac90-4ec0-a011-f6fe68c8ec52",
+      "name": "Read CRM contacts",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        280,
+        0
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.KIT_CRM_BASE }}/crm/v3/objects/contacts?limit=1",
+        "options": {}
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "2e255a7b-58f8-4284-aa47-4b75393273f4",
+      "name": "Heartbeat input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        560,
+        0
+      ],
+      "parameters": {
+        "jsCode": "return [{ json: { workflow: $workflow.name, contacts: $json.total ?? null } }];"
+      }
+    },
+    {
+      "id": "75f27196-e257-4198-a1db-2f0e7d3e7d29",
+      "name": "Heartbeat",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        840,
+        0
+      ],
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "",
+          "cachedResultName": "Kit · Heartbeat"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "mode": "once",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      }
+    },
+    {
+      "id": "584ec157-cd7a-42dc-a979-5a9b05ea002c",
+      "name": "Note: A scheduled workflow with a heartbeat",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        -320
+      ],
+      "parameters": {
+        "content": "## A scheduled workflow with a heartbeat\nStands in for any nightly sync. The last node records a success; *Kit · Heartbeat monitor* alerts if it goes quiet, including when the workflow is switched off and no error is ever raised.",
+        "width": 640,
+        "height": 200,
+        "color": 7
+      }
+    }
+  ],
+  "connections": {
+    "Every night at 02:00": {
+      "main": [
+        [
+          {
+            "node": "Read CRM contacts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read CRM contacts": {
+      "main": [
+        [
+          {
+            "node": "Heartbeat input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Heartbeat input": {
+      "main": [
+        [
+          {
+            "node": "Heartbeat",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true
+  }
+}

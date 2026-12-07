@@ -1,0 +1,503 @@
+{
+  "name": "Example · Form to CRM (with the kit)",
+  "nodes": [
+    {
+      "id": "089ee5eb-046c-43fc-a8b8-b2d8bd91a3fc",
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "form-kit",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "webhookId": "b83b4046-e72e-4145-a980-c9d16bc7361f"
+    },
+    {
+      "id": "a7f2aa03-03d3-41db-ae4b-60e54be4cf68",
+      "name": "Intake input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        280,
+        0
+      ],
+      "parameters": {
+        "jsCode": "\nreturn [{ json: {\n  body: $json.body,\n  headers: $json.headers,\n  webhook: 'form-kit',\n  execution_id: String($execution.id),\n  scope: 'form',\n  // The form sends submission_id; the older embed doesn't, so those are keyed by payload hash\n  // without delivered_at, which changes on every retry.\n  key: { eventIdPath: 'submission_id', ignore: ['delivered_at'] },\n} }];"
+      }
+    },
+    {
+      "id": "dced334b-da25-40fc-ade9-30d2326b38a2",
+      "name": "Idempotent intake",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        560,
+        0
+      ],
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "",
+          "cachedResultName": "Kit · Idempotent intake"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "mode": "once",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      }
+    },
+    {
+      "id": "22c478dc-02f4-4bc3-a477-4c70635ceccb",
+      "name": "Seen before?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        840,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "9003f2d9-478a-4c37-af5c-4b613aa2c4e1",
+              "leftValue": "={{ $json.duplicate }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "686b4f4d-9b2a-4910-a9f0-e751be1e5907",
+      "name": "Already handled (200)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1120,
+        -200
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ duplicate: true, key: $json.key, first: $json.first }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      }
+    },
+    {
+      "id": "d994e527-2e50-4d73-a97e-59216c1d926d",
+      "name": "Accepted (202)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1120,
+        200
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ accepted: true, key: $json.key }) }}",
+        "options": {
+          "responseCode": 202
+        }
+      }
+    },
+    {
+      "id": "559f411a-410a-4b66-a7a7-8eabc6fd51be",
+      "name": "Payment checks",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1400,
+        200
+      ],
+      "parameters": {
+        "jsCode": "// ---- examples/registration.js (inlined by scripts/build-workflows.mjs; edit the file, not this node)\n// The example flow's own logic: a paid workshop sign-up form (Jotform/Typeform-style webhook with\n// the payment already taken) that becomes a CRM contact and a deal.\n//\n// Self-contained: inlined into the example's Code nodes by build-workflows.mjs and imported by the\n// tests and the chaos script.\n\nconst COUPONS = {\n  TEAM10: { percent: 10 },\n  EARLY50: { amount_cents: 5000 },\n};\n\n// What the order should have cost, in integer cents. Percent discounts round half up to the cent.\nfunction orderTotalCents(sub) {\n  const seats = Number(sub.seats);\n  const unit = Number(sub.unit_price_cents);\n  if (!Number.isInteger(seats) || seats < 1) throw new Error(`seats must be a whole number of at least 1, got ${JSON.stringify(sub.seats)}`);\n  if (!Number.isInteger(unit) || unit < 0) throw new Error(`unit_price_cents must be whole cents, got ${JSON.stringify(sub.unit_price_cents)}`);\n  const gross = seats * unit;\n  const code = String(sub.coupon ?? '').trim().toUpperCase();\n  if (!code) return gross;\n  const c = COUPONS[code];\n  if (!c) throw new Error(`unknown coupon ${JSON.stringify(sub.coupon)}`);\n  const off = c.percent ? Math.floor((gross * c.percent) / 100 + 0.5) : Math.min(gross, c.amount_cents);\n  return gross - off;\n}\n\nfunction paymentChecks(sub) {\n  return [{ name: 'amount_paid_cents', expected: orderTotalCents(sub), actual: Number(sub.amount_paid_cents) }];\n}\n\nfunction toContact(sub) {\n  const [first = '', ...rest] = String(sub.name ?? '').trim().split(/\\s+/);\n  return { email: sub.email, phone: sub.phone, first_name: first, last_name: rest.join(' '), company: sub.company, event_at: sub.submitted_at };\n}\n\n// HubSpot's batch upsert takes a unique property as the id, so a second delivery of the same\n// submission updates the same deal instead of adding one.\nfunction toDealUpsert(sub, key, contactId) {\n  const seats = Number(sub.seats);\n  return {\n    inputs: [\n      {\n        idProperty: 'kit_submission_key',\n        id: key,\n        properties: {\n          dealname: `${sub.workshop || 'Workshop'} · ${sub.company || sub.name} · ${seats} seat${seats === 1 ? '' : 's'}`,\n          amount: (Number(sub.amount_paid_cents) / 100).toFixed(2),\n          dealstage: 'closedwon',\n          kit_submission_key: key,\n          kit_contact_id: String(contactId),\n          contact_email: String(sub.email ?? '').trim(),\n          submitted_at: sub.submitted_at,\n        },\n      },\n    ],\n  };\n}\n\n// ---- this node\nconst sub = $('Webhook').first().json.body;\nreturn [{ json: { label: 'amount paid', checks: paymentChecks(sub), request: null } }];\n"
+      }
+    },
+    {
+      "id": "341613e2-3d40-4c83-abf7-d3b3338e1a59",
+      "name": "Check amount paid",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        1680,
+        200
+      ],
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "",
+          "cachedResultName": "Kit · Guarded call"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "mode": "once",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      }
+    },
+    {
+      "id": "c2ee0566-e3ef-4fee-ae87-6d1d3c18eb29",
+      "name": "Contact from form",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1960,
+        200
+      ],
+      "parameters": {
+        "jsCode": "// ---- examples/registration.js (inlined by scripts/build-workflows.mjs; edit the file, not this node)\n// The example flow's own logic: a paid workshop sign-up form (Jotform/Typeform-style webhook with\n// the payment already taken) that becomes a CRM contact and a deal.\n//\n// Self-contained: inlined into the example's Code nodes by build-workflows.mjs and imported by the\n// tests and the chaos script.\n\nconst COUPONS = {\n  TEAM10: { percent: 10 },\n  EARLY50: { amount_cents: 5000 },\n};\n\n// What the order should have cost, in integer cents. Percent discounts round half up to the cent.\nfunction orderTotalCents(sub) {\n  const seats = Number(sub.seats);\n  const unit = Number(sub.unit_price_cents);\n  if (!Number.isInteger(seats) || seats < 1) throw new Error(`seats must be a whole number of at least 1, got ${JSON.stringify(sub.seats)}`);\n  if (!Number.isInteger(unit) || unit < 0) throw new Error(`unit_price_cents must be whole cents, got ${JSON.stringify(sub.unit_price_cents)}`);\n  const gross = seats * unit;\n  const code = String(sub.coupon ?? '').trim().toUpperCase();\n  if (!code) return gross;\n  const c = COUPONS[code];\n  if (!c) throw new Error(`unknown coupon ${JSON.stringify(sub.coupon)}`);\n  const off = c.percent ? Math.floor((gross * c.percent) / 100 + 0.5) : Math.min(gross, c.amount_cents);\n  return gross - off;\n}\n\nfunction paymentChecks(sub) {\n  return [{ name: 'amount_paid_cents', expected: orderTotalCents(sub), actual: Number(sub.amount_paid_cents) }];\n}\n\nfunction toContact(sub) {\n  const [first = '', ...rest] = String(sub.name ?? '').trim().split(/\\s+/);\n  return { email: sub.email, phone: sub.phone, first_name: first, last_name: rest.join(' '), company: sub.company, event_at: sub.submitted_at };\n}\n\n// HubSpot's batch upsert takes a unique property as the id, so a second delivery of the same\n// submission updates the same deal instead of adding one.\nfunction toDealUpsert(sub, key, contactId) {\n  const seats = Number(sub.seats);\n  return {\n    inputs: [\n      {\n        idProperty: 'kit_submission_key',\n        id: key,\n        properties: {\n          dealname: `${sub.workshop || 'Workshop'} · ${sub.company || sub.name} · ${seats} seat${seats === 1 ? '' : 's'}`,\n          amount: (Number(sub.amount_paid_cents) / 100).toFixed(2),\n          dealstage: 'closedwon',\n          kit_submission_key: key,\n          kit_contact_id: String(contactId),\n          contact_email: String(sub.email ?? '').trim(),\n          submitted_at: sub.submitted_at,\n        },\n      },\n    ],\n  };\n}\n\n// ---- this node\nreturn [{ json: { contact: toContact($('Webhook').first().json.body), execution_id: String($execution.id) } }];\n"
+      }
+    },
+    {
+      "id": "bcd26fad-57f2-4fcf-acd4-46145a69f3d6",
+      "name": "Upsert contact",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        2240,
+        200
+      ],
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "",
+          "cachedResultName": "Kit · Upsert contact"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "mode": "once",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      }
+    },
+    {
+      "id": "43d8f5b7-d245-42d3-aed0-9b1c770c552b",
+      "name": "Deal request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2520,
+        200
+      ],
+      "parameters": {
+        "jsCode": "// ---- examples/registration.js (inlined by scripts/build-workflows.mjs; edit the file, not this node)\n// The example flow's own logic: a paid workshop sign-up form (Jotform/Typeform-style webhook with\n// the payment already taken) that becomes a CRM contact and a deal.\n//\n// Self-contained: inlined into the example's Code nodes by build-workflows.mjs and imported by the\n// tests and the chaos script.\n\nconst COUPONS = {\n  TEAM10: { percent: 10 },\n  EARLY50: { amount_cents: 5000 },\n};\n\n// What the order should have cost, in integer cents. Percent discounts round half up to the cent.\nfunction orderTotalCents(sub) {\n  const seats = Number(sub.seats);\n  const unit = Number(sub.unit_price_cents);\n  if (!Number.isInteger(seats) || seats < 1) throw new Error(`seats must be a whole number of at least 1, got ${JSON.stringify(sub.seats)}`);\n  if (!Number.isInteger(unit) || unit < 0) throw new Error(`unit_price_cents must be whole cents, got ${JSON.stringify(sub.unit_price_cents)}`);\n  const gross = seats * unit;\n  const code = String(sub.coupon ?? '').trim().toUpperCase();\n  if (!code) return gross;\n  const c = COUPONS[code];\n  if (!c) throw new Error(`unknown coupon ${JSON.stringify(sub.coupon)}`);\n  const off = c.percent ? Math.floor((gross * c.percent) / 100 + 0.5) : Math.min(gross, c.amount_cents);\n  return gross - off;\n}\n\nfunction paymentChecks(sub) {\n  return [{ name: 'amount_paid_cents', expected: orderTotalCents(sub), actual: Number(sub.amount_paid_cents) }];\n}\n\nfunction toContact(sub) {\n  const [first = '', ...rest] = String(sub.name ?? '').trim().split(/\\s+/);\n  return { email: sub.email, phone: sub.phone, first_name: first, last_name: rest.join(' '), company: sub.company, event_at: sub.submitted_at };\n}\n\n// HubSpot's batch upsert takes a unique property as the id, so a second delivery of the same\n// submission updates the same deal instead of adding one.\nfunction toDealUpsert(sub, key, contactId) {\n  const seats = Number(sub.seats);\n  return {\n    inputs: [\n      {\n        idProperty: 'kit_submission_key',\n        id: key,\n        properties: {\n          dealname: `${sub.workshop || 'Workshop'} · ${sub.company || sub.name} · ${seats} seat${seats === 1 ? '' : 's'}`,\n          amount: (Number(sub.amount_paid_cents) / 100).toFixed(2),\n          dealstage: 'closedwon',\n          kit_submission_key: key,\n          kit_contact_id: String(contactId),\n          contact_email: String(sub.email ?? '').trim(),\n          submitted_at: sub.submitted_at,\n        },\n      },\n    ],\n  };\n}\n\n// ---- this node\nconst key = $('Idempotent intake').first().json.key;\nreturn [{ json: {\n  label: 'upsert deal',\n  request: {\n    method: 'POST',\n    url: $env.KIT_CRM_BASE + '/crm/v3/objects/deals/batch/upsert',\n    body: toDealUpsert($('Webhook').first().json.body, key, $json.contact_id),\n    auth_env: 'KIT_CRM_TOKEN',\n  },\n} }];\n"
+      }
+    },
+    {
+      "id": "ea62521c-de3e-475c-ae36-01ba5953cdd4",
+      "name": "Upsert deal",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        2800,
+        200
+      ],
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "",
+          "cachedResultName": "Kit · Guarded call"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "mode": "once",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      }
+    },
+    {
+      "id": "c6881883-545a-448e-a73c-8bbd98489740",
+      "name": "Run result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3080,
+        200
+      ],
+      "parameters": {
+        "jsCode": "\nconst contact = $('Upsert contact').first().json;\nconst deal = $json;\nreturn [{ json: { result: JSON.stringify({\n  contact_id: contact.contact_id,\n  contact_action: contact.action,\n  deal_id: deal.body?.results?.[0]?.id ?? null,\n  retries: (contact.retries || 0) + (deal.retries || 0),\n}) } }];"
+      }
+    },
+    {
+      "id": "c31e1e79-05bb-46d8-a95d-d7f9daf3657f",
+      "name": "Mark done",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        3360,
+        200
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "kit_keys"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "id",
+              "condition": "eq",
+              "keyValue": "={{ $('Idempotent intake').first().json.claim_id }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "status": "done",
+            "result": "={{ $json.result }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "result",
+              "displayName": "result",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "ddb03c47-08c6-4503-ad88-e7f3db483c54",
+      "name": "Note: Form to CRM, with the kit",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        280,
+        -520
+      ],
+      "parameters": {
+        "content": "## Form to CRM, with the kit\n1. **Intake**: claim the delivery's key; a repeat gets 200 with the first result and stops.\n2. **Ack fast** (202), then work: providers retry slow webhooks, which is where many duplicates come from.\n3. **Check** the amount paid before anything is written.\n4. **Upsert** the contact (email, then phone), then **upsert** the deal by the delivery key.\n5. **Mark done.** Any failure lands in *Kit · Dead letter* with the payload, ready to replay.",
+        "width": 900,
+        "height": 300,
+        "color": 7
+      }
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Intake input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Intake input": {
+      "main": [
+        [
+          {
+            "node": "Idempotent intake",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Idempotent intake": {
+      "main": [
+        [
+          {
+            "node": "Seen before?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Seen before?": {
+      "main": [
+        [
+          {
+            "node": "Already handled (200)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Accepted (202)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Accepted (202)": {
+      "main": [
+        [
+          {
+            "node": "Payment checks",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Payment checks": {
+      "main": [
+        [
+          {
+            "node": "Check amount paid",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check amount paid": {
+      "main": [
+        [
+          {
+            "node": "Contact from form",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Contact from form": {
+      "main": [
+        [
+          {
+            "node": "Upsert contact",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upsert contact": {
+      "main": [
+        [
+          {
+            "node": "Deal request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Deal request": {
+      "main": [
+        [
+          {
+            "node": "Upsert deal",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upsert deal": {
+      "main": [
+        [
+          {
+            "node": "Run result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run result": {
+      "main": [
+        [
+          {
+            "node": "Mark done",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true
+  }
+}
