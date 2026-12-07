@@ -90,7 +90,8 @@ for (const f of order) {
 
 // ---- schedule registry: the nightly sync is expected once a day (every 20 s in --fast)
 const now = new Date().toISOString();
-await api('POST', `/projects/${project.id}/data-tables/${tableIds.kit_schedules}/insert`, {
+const scheduleRows = await api('GET', `/projects/${project.id}/data-tables/${tableIds.kit_schedules}/rows?take=10`);
+if (!scheduleRows.data.some((r) => r.workflow === 'Example · Nightly CRM sync')) await api('POST', `/projects/${project.id}/data-tables/${tableIds.kit_schedules}/insert`, {
   data: [
     {
       workflow: 'Example · Nightly CRM sync',

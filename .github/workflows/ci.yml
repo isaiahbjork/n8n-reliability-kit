@@ -1,0 +1,40 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: [20, 22]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm test
+      - name: Workflow JSON matches the code it is built from
+        run: node scripts/build-workflows.mjs && git diff --exit-code -- workflows/
+
+  end-to-end:
+    # Boots n8n 3.4.4 and Mailpit in Docker, loads the kit, and sends 40 form submissions with
+    # duplicate and out-of-order deliveries and a flaky CRM. Fails on any duplicate, lost
+    # submission, wrong amount, stale contact, or a missing silent-schedule alert.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Start n8n, Mailpit and the stand-ins
+        run: PROVISION_ARGS=--fast bash scripts/up.sh
+      - name: Chaos run, 40 submissions
+        run: npm run test:e2e
+      - name: n8n log on failure
+        if: failure()
+        run: docker logs relkit-n8n 2>&1 | tail -200

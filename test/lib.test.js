@@ -217,6 +217,11 @@ test('digest: counts deliveries, blocked duplicates, retries and open dead lette
     [4, 2, 1, 1, 2, 2, 1, 1],
   );
   assert.equal(s.schedules[0].ok, true);
+  const held = [1, 2, 3].map((n) => ({ status: 'open', kind: 'invariant', workflow: 'F', node: 'Check', error: 'expected ' + n, createdAt: at, updatedAt: at }));
+  const top = digestStats({ keys, deadLetters: [...deadLetters, ...held], schedules, now }).top_failure;
+  assert.equal(top.count, 4);
+  assert.equal(top.node, 'Check');
+  assert.equal(top.other_errors.length, 3);
   assert.match(digestEmail(s).subject, /4 deliveries, 1 duplicates blocked, 2 open dead letters/);
 });
 

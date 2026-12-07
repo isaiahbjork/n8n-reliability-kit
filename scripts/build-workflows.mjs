@@ -796,7 +796,8 @@ return [{ json: { stats, wantsExplanation } }];`,
         specifyBody: 'json',
         jsonBody: `={{ JSON.stringify({
   model: $env.KIT_EXPLAIN_MODEL || 'claude-haiku-5-5',
-  max_tokens: 160,
+  max_tokens: 1024,
+  output_config: { effort: 'low' },
   system: 'You help the person who maintains these n8n workflows. In at most two sentences, say what failed and the most likely cause, using only the workflow name, node name, error text and count given. If the cause is not clear from that, say what to check first. No preamble, no markdown, no fixes beyond that.',
   messages: [{ role: 'user', content: JSON.stringify($json.stats.top_failure) }]
 }) }}`,
@@ -812,8 +813,9 @@ return [{ json: { stats, wantsExplanation } }];`,
         `
 const { stats } = $('Build digest').first().json;
 const r = $input.first().json;
-const explanation = Array.isArray(r.content) ? r.content.filter((b) => b.type === 'text').map((b) => b.text).join(' ').trim() : null;
-const usage = r.usage ? { model: r.model, input_tokens: r.usage.input_tokens, output_tokens: r.usage.output_tokens } : null;
+// Haiku 5.5 thinks before it answers; thinking blocks are skipped and only the text is used.
+const explanation = Array.isArray(r.content) ? r.content.filter((b) => b.type === 'text').map((b) => b.text).join(' ').trim() || null : null;
+const usage = r.usage ? { model: r.model, input_tokens: r.usage.input_tokens, output_tokens: r.usage.output_tokens, stop_reason: r.stop_reason } : null;
 return [{ json: { stats, explanation, usage, ...digestEmail(stats, { explanation }) } }];`,
       ),
       [7, 0],
@@ -970,9 +972,9 @@ return [{ json: { result: JSON.stringify({
 3. **Check** the amount paid before anything is written.
 4. **Upsert** the contact (email, then phone), then **upsert** the deal by the delivery key.
 5. **Mark done.** Any failure lands in *Kit · Dead letter* with the payload, ready to replay.`,
-      [1, -2.6],
-      900,
-      300,
+      [1, -1.9],
+      980,
+      200,
     ),
   ];
   const edges = [

@@ -3,6 +3,10 @@
 #   n8n 3.4.4 and Mailpit in Docker, the CRM stand-in on the host, then scripts/provision.mjs.
 # Same services as docker-compose.yml, with plain `docker run` so it works without the compose plugin.
 #
+# N8N_RUNNERS_MAX_CONCURRENCY=32: the kit's outbound calls run inside Code nodes, and a call that is
+# backing off holds a task-runner slot while it waits. With n8n's default of 10 slots, a CRM outage
+# queued new deliveries' intake behind those waits (ack p95 8 s); with 32 it was 1.2 s.
+#
 #   npm run up                    # or: ENV_FILE=/path/to/.env npm run up
 #
 # ENV_FILE (default: ./.env if it exists) is handed to the n8n container with --env-file, so an
@@ -41,6 +45,7 @@ docker run -d --name relkit-n8n --network relkit -p "$N8N_PORT:5678" \
   -e WEBHOOK_URL="http://localhost:$N8N_PORT/" \
   -e N8N_BLOCK_ENV_ACCESS_IN_NODE=false \
   -e DB_SQLITE_POOL_SIZE=3 \
+  -e N8N_RUNNERS_MAX_CONCURRENCY=32 \
   -e N8N_DIAGNOSTICS_ENABLED=false -e N8N_PERSONALIZATION_ENABLED=false \
   -e N8N_SECURE_COOKIE=false \
   -e NODE_FUNCTION_ALLOW_BUILTIN=crypto \
