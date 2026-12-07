@@ -4,10 +4,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>n8n-reliability-kit · no duplicate records, no silent failures</title>
-<meta name="description" content="Importable n8n sub-workflows: idempotent webhooks, contact upserts, guarded calls with backoff, a dead-letter queue with replay, and heartbeat alerts. Same traffic: the typical build left 83 duplicate contacts and lost 30 submissions; the kit left 0 and lost 0.">
+<meta name="description" content="Importable n8n sub-workflows: idempotent webhooks, contact upserts, guarded calls with backoff, a dead-letter queue with replay, and heartbeat alerts. Same traffic: the typical build left 86 duplicate contacts and lost 29 submissions; the kit left 0 and lost 0.">
 <meta property="og:type" content="website">
 <meta property="og:title" content="n8n-reliability-kit: no duplicate records, no silent failures">
-<meta property="og:description" content="Same traffic into two n8n flows: the typical build left 83 duplicate contacts and lost 30 submissions. The kit: 0 and 0. Open source, MIT.">
+<meta property="og:description" content="Same traffic into two n8n flows: the typical build left 86 duplicate contacts and lost 29 submissions. The kit: 0 and 0. Open source, MIT.">
 <meta property="og:image" content="https://isaiahbjork.github.io/n8n-reliability-kit/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
@@ -60,17 +60,17 @@ footer{margin-top:64px;color:var(--faint);font-size:13px;display:flex;justify-co
   <h1>n8n-reliability-kit</h1>
   <p class="lede">Importable n8n sub-workflows that stop duplicate records and silent failures: an idempotent webhook intake, a contact upsert, guarded calls with backoff, a dead-letter queue with replay, and heartbeat alerts.</p>
 
-  <video src="demo.mp4" poster="og.png" controls muted playsinline preload="metadata"></video>
+  <video src="run.mp4" poster="og.png" controls muted playsinline preload="metadata"></video>
 
   <h2>Same traffic, two flows</h2>
   <table>
     <thead><tr><th></th><th>Typical build</th><th>With the kit</th></tr></thead>
     <tbody>
-      <tr><td>Duplicate contacts</td><td class="n bad">83</td><td class="n good">0</td></tr>
-      <tr><td>Duplicate deals</td><td class="n bad">51</td><td class="n good">0</td></tr>
-      <tr><td>Submissions lost</td><td class="n bad">30</td><td class="n good">0 <span class="note">(15 replayed)</span></td></tr>
-      <tr><td>Deals with the wrong amount</td><td class="n bad">4</td><td class="n good">0 <span class="note">(4 held)</span></td></tr>
-      <tr><td>Contacts showing older data</td><td class="n bad">15</td><td class="n good">0</td></tr>
+      <tr><td>Duplicate contacts</td><td class="n bad">86</td><td class="n good">0</td></tr>
+      <tr><td>Duplicate deals</td><td class="n bad">48</td><td class="n good">0</td></tr>
+      <tr><td>Submissions lost</td><td class="n bad">29</td><td class="n good">0 <span class="note">(9 replayed)</span></td></tr>
+      <tr><td>Deals with the wrong amount</td><td class="n bad">3</td><td class="n good">0 <span class="note">(4 held)</span></td></tr>
+      <tr><td>Contacts showing older data</td><td class="n bad">14</td><td class="n good">0</td></tr>
     </tbody>
   </table>
   <p class="note">200 form submissions as 266 webhook deliveries (66 sent twice, 14 out of order), a CRM that fails 5% of calls and goes down for 12 seconds. A recorded run on n8n 3.4.4 in Docker; the CRM is a HubSpot-shaped stand-in and email goes to a local catcher.</p>

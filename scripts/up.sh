@@ -5,7 +5,7 @@
 #
 # N8N_RUNNERS_MAX_CONCURRENCY=32: the kit's outbound calls run inside Code nodes, and a call that is
 # backing off holds a task-runner slot while it waits. With n8n's default of 10 slots, a CRM outage
-# queued new deliveries' intake behind those waits (ack p95 8 s); with 32 it was 1.2 s.
+# queued new deliveries' intake behind those waits (ack p95 8 s); with 32 it stayed under 1 s.
 #
 #   npm run up                    # production schedules
 #   npm run up -- --fast          # the chaos run's schedules (needed for npm run chaos)

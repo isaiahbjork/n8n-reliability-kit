@@ -1,5 +1,5 @@
 {
-  "run_at": "2026-12-07T01:20:11.703Z",
+  "run_at": "2026-12-07T01:48:29.567Z",
   "seed": 7,
   "traffic": {
     "submissions": 200,
@@ -12,33 +12,33 @@
     "crm_fail_rate": 0.05,
     "crm_outage_seconds": 12,
     "crm_errors_served": {
-      "typical": 47,
-      "kit": 147
+      "typical": 49,
+      "kit": 108
     }
   },
   "typical": {
-    "contacts": 229,
-    "duplicate_contacts": 83,
-    "deals": 219,
-    "duplicate_deals": 51,
-    "lost_submissions": 30,
-    "wrong_amount_deals": 4,
-    "stale_contacts": 15,
-    "ack_ms_p50": 47,
-    "ack_ms_p95": 326,
+    "contacts": 233,
+    "duplicate_contacts": 86,
+    "deals": 217,
+    "duplicate_deals": 48,
+    "lost_submissions": 29,
+    "wrong_amount_deals": 3,
+    "stale_contacts": 14,
+    "ack_ms_p50": 49,
+    "ack_ms_p95": 254,
     "http": {
       "200": 266
     }
   },
   "kit": {
     "before_replay": {
-      "contacts": 154,
+      "contacts": 158,
       "duplicate_contacts": 0,
-      "deals": 181,
+      "deals": 187,
       "duplicate_deals": 0,
-      "lost_submissions": 15,
+      "lost_submissions": 9,
       "wrong_amount_deals": 0,
-      "stale_contacts": 1
+      "stale_contacts": 2
     },
     "contacts": 163,
     "duplicate_contacts": 0,
@@ -47,35 +47,35 @@
     "lost_submissions": 0,
     "wrong_amount_deals": 0,
     "stale_contacts": 0,
-    "ack_ms_p50": 212,
-    "ack_ms_p95": 1151,
+    "ack_ms_p50": 221,
+    "ack_ms_p95": 975,
     "http": {
       "200": 66,
       "202": 200
     },
     "duplicates_blocked": 66,
-    "retries": 105,
-    "dead_letters": 19,
-    "dead_letters_replayed": 15,
+    "retries": 79,
+    "dead_letters": 13,
+    "dead_letters_replayed": 9,
     "held_for_a_person": 4,
-    "alert_emails": 3
+    "alert_emails": 2
   },
   "silent_schedule": {
     "cadence_seconds": 20,
     "grace_seconds": 10,
     "monitor_every_seconds": 10,
-    "switched_off_at": "2026-12-07T01:20:26.746Z",
-    "alert_at": "2026-12-07T01:20:50.499Z",
-    "seconds_to_alert": 23.8,
+    "switched_off_at": "2026-12-07T01:48:44.699Z",
+    "alert_at": "2026-12-07T01:49:08.339Z",
+    "seconds_to_alert": 23.6,
     "alert_subject": "[n8n] Example · Nightly CRM sync hasn't run"
   },
   "digest": {
-    "subject": "[n8n health] 281 deliveries, 66 duplicates blocked, 4 open dead letters, 1 silent schedule",
-    "explanation": "The invariant check \"amount_paid_cents\" failed 4 times in \"Example · Form to CRM (with the kit)\": each received amount is about 11% above the expected value, a consistent ratio of 10/9. That pattern suggests a fee, tax, or rounding step is being applied on one side of the comparison but not the other, so check the amount calculation in the node that feeds this stop.",
+    "subject": "[n8n health] 275 deliveries, 66 duplicates blocked, 4 open dead letters, 1 silent schedule",
+    "explanation": "The \"Stop: invariant failed\" node in \"Example · Form to CRM (with the kit)\" fired 4 times because amount_paid_cents came out about 10% higher than expected on every failing record (for example 49800 vs 44820). That pattern suggests a tax, fee, or rounding step being applied twice or a discount being dropped, so check the amount calculation nodes first.",
     "usage": {
       "model": "claude-haiku-5-5",
       "input_tokens": 298,
-      "output_tokens": 299,
+      "output_tokens": 123,
       "stop_reason": "end_turn"
     }
   }
