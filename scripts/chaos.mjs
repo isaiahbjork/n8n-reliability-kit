@@ -290,6 +290,20 @@ await progress({ replay_at: new Date().toISOString(), replay_count: replaySummar
 log(`replay: re-posted ${replaySummary?.replayed ?? 0} dead letters`);
 await sleep(2000);
 const afterReplay = await waitQuiet('after replay');
+// A person fixes one held registration (charges the right amount) and releases it.
+let release = null;
+const held = afterReplay.deadLetters.find((d) => d.status === 'open' && d.kind === 'invariant');
+if (held) {
+  const fixed = JSON.parse(held.payload);
+  fixed.amount_paid_cents = orderTotalCents(fixed);
+  const dealsBefore = (await (await fetch(`${STANDINS}/_stats`)).json()).tenants.kit?.deals ?? 0;
+  const r = await post(`${N8N}/webhook/kit-replay`, { ids: [held.id], release: true, payload: fixed }, ADMIN);
+  await sleep(2000);
+  await waitQuiet('after release');
+  const dealsAfter = (await (await fetch(`${STANDINS}/_stats`)).json()).tenants.kit?.deals ?? 0;
+  release = { dead_letter: held.id, key: held.key, answer: Array.isArray(r.body) ? r.body[0] : r.body, deals_added: dealsAfter - dealsBefore };
+  log(`released held ${held.key} with the corrected amount: ${release.deals_added} deal added`);
+}
 await progress({ phase: 'digest' });
 const digest = await post(`${N8N}/webhook/kit-digest`, {}, ADMIN);
 const digestBody = Array.isArray(digest.body) ? digest.body[0] : digest.body;
@@ -325,7 +339,9 @@ function score(state) {
   for (const d of state?.deals ?? []) {
     const id = identity(d.properties.contact_email, d.properties.submitted_at);
     dealIds.set(id, (dealIds.get(id) ?? 0) + 1);
-    if ([...mismatched].some((m) => identity(m.email, m.submitted_at) === id)) wrongAmount++;
+    // A deal for a mismatched registration at the amount that was wrongly charged. (A held one that
+    // a person released with the corrected amount is right.)
+    if ([...mismatched].some((m) => identity(m.email, m.submitted_at) === id && Number(d.properties.amount) === m.amount_paid_cents / 100)) wrongAmount++;
   }
   const lost = expected.filter((s) => !dealIds.has(identity(s.sub.email, s.sub.submitted_at))).length;
   const duplicateDeals = [...dealIds.values()].reduce((n, v) => n + v - 1, 0);
@@ -397,6 +413,7 @@ const report = {
     seconds_to_alert: silentAlert && scheduleOffAt ? Math.round((Date.parse(silentAlert.Created) - scheduleOffAt) / 100) / 10 : null,
     alert_subject: silentAlert?.Subject ?? null,
   },
+  release,
   digest: { subject: digestBody?.subject ?? null, explanation: digestBody?.explanation ?? null, usage: digestBody?.usage ?? null },
 };
 await progress({ phase: 'done', done_at: new Date().toISOString(), final: { typical: report.typical, kit: report.kit } });
@@ -431,9 +448,10 @@ if (ASSERT) {
   if (k.wrong_amount_deals) failures.push(`${k.wrong_amount_deals} deals with a wrong amount`);
   if (k.stale_contacts) failures.push(`${k.stale_contacts} contacts showing older data`);
   if (!report.silent_schedule.alert_at) failures.push('no alert for the switched-off schedule');
+  if (release && release.deals_added !== 1) failures.push(`releasing a held registration added ${release.deals_added} deals, not 1`);
   if (failures.length) {
     console.error('FAIL: ' + failures.join(', '));
     process.exit(1);
   }
-  console.log('PASS: no duplicates, nothing lost, no wrong amounts, no stale contacts, silent schedule alerted');
+  console.log(`PASS: no duplicates, nothing lost, no wrong amounts, no stale contacts, silent schedule alerted${release ? ', held registration released' : ''}`);
 }

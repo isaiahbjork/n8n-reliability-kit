@@ -775,12 +775,65 @@ return findSilent(rows, Date.now(), $env.GENERIC_TIMEZONE || 'UTC').map((s) => (
       [3, 0],
     ),
     dtUpdate('Mark alerted', 'kit_schedules', [['id', 'eq', "={{ $('Find silent schedules').item.json.id }}"]], { last_alert_at: '={{ $now.toISO() }}' }, [4, 0]),
+    // A run that dies after the 202 (an n8n restart) leaves its claim in flight and the provider
+    // won't retry. Past the lease, the claim becomes a dead letter with its payload.
+    dtGet(
+      'Claims in flight',
+      'kit_keys',
+      ['done', 'duplicate', 'failed', 'held', 'released'].map((st) => ['status', 'neq', st]),
+      [1, 1.4],
+      { executeOnce: true },
+    ),
+    code(
+      'Past their lease',
+      script(
+        ['lib/claim.js', 'lib/deadletter.js'],
+        `
+const rows = $input.all().map((i) => i.json).filter((r) => r.id !== undefined);
+return findExpired(rows, Date.now(), 600).map((claim) => ({ json: stuckDeadLetter(claim, 600) }));`,
+      ),
+      [2, 1.4],
+    ),
+    dtInsert(
+      'Store as dead letters',
+      'kit_dead_letters',
+      Object.fromEntries(
+        ['workflow', 'workflow_id', 'node', 'error', 'kind', 'execution_id', 'key', 'payload', 'headers', 'webhook', 'replayable', 'status']
+          .map((c) => [c, `={{ $('Past their lease').item.json.${c} }}`])
+          .concat([
+            ['alerted', true],
+            ['replay_note', ''],
+          ]),
+      ),
+      [3, 1.4],
+    ),
+    dtUpdate('Fail the stuck claims', 'kit_keys', [['id', 'eq', "={{ $('Past their lease').item.json.claim_id }}"]], { status: 'failed' }, [4, 1.4]),
+    code(
+      'One email for all of them',
+      `
+const stuck = $('Past their lease').all().map((i) => i.json);
+const list = stuck.map((d) => '<li><code>' + d.key + '</code> on ' + d.webhook + '</li>').join('');
+return [{ json: {
+  subject: '[n8n] ' + stuck.length + ' run' + (stuck.length === 1 ? '' : 's') + ' stopped mid-run; moved to dead letters',
+  text: stuck.map((d) => d.key + ': ' + d.error).join('\\n') + '\\n\\nReplay them with POST /webhook/kit-replay and header X-Kit-Key.',
+  html: '<div style="font:14px/1.5 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;max-width:620px;color:#111"><p style="margin:0 0 4px;font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:#b42318">Stopped mid-run</p><h2 style="margin:0 0 12px;font-size:20px;font-weight:600">' + stuck.length + ' accepted deliveries never finished</h2><p style="margin:0">Their webhooks were answered, so the sender won\\'t retry. Each is now a dead letter with its payload:</p><ul>' + list + '</ul><p style="margin:12px 0 0">Replay them with <code style="white-space:nowrap">POST /webhook/kit-replay</code> and the <code style="white-space:nowrap">X-Kit-Key</code> header.</p></div>',
+} }];`,
+      [5, 1.4],
+      { executeOnce: true },
+    ),
+    email('Stuck runs alert', { subject: '={{ $json.subject }}', html: '={{ $json.html }}', text: '={{ $json.text }}' }, [6, 1.4]),
   ];
   const edges = [
     ['Every 15 minutes', 'Read schedules'],
     ['Read schedules', 'Find silent schedules'],
     ['Find silent schedules', 'Silence alert'],
     ['Silence alert', 'Mark alerted'],
+    ['Every 15 minutes', 'Claims in flight'],
+    ['Claims in flight', 'Past their lease'],
+    ['Past their lease', 'Store as dead letters'],
+    ['Store as dead letters', 'Fail the stuck claims'],
+    ['Fail the stuck claims', 'One email for all of them'],
+    ['One email for all of them', 'Stuck runs alert'],
   ];
   return workflow(WF.monitor, nodes, edges);
 }

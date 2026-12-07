@@ -5,6 +5,8 @@
 - `chaos-report.json`: the traffic that was sent and what each flow left in its CRM (the README table).
 - `executions.json`: every execution of the two example flows (275 kit runs, 266 typical runs), the 13 dead-letter runs, the replay, the heartbeat monitor's alert and the digests, each with its path through the nodes and n8n's own per-node milliseconds.
 
+Two sets of answer times: the README's (221 ms median, 975 ms p95) are measured by the sender over the 266 deliveries; `executions.json` measures inside n8n, from execution start to the Respond to Webhook node, over all 275 intake runs (the 266 deliveries plus 9 replays). The digest's "275 deliveries" counts the same 275 runs.
+
 Seed 7, so `npm run chaos` sends the same 266 deliveries. The CRM's 5% failures are random per call, so a new run's counts move by a few.
 
 ## The Claude call

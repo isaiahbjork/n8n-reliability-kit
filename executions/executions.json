@@ -2,7 +2,7 @@
   "summary": {
     "exported_at": "2026-12-07T01:50:59.752Z",
     "n8n": "3.4.4",
-    "note": "Real executions from a local n8n run of scripts/chaos.mjs. Per-node times are n8n's own executionTime; an Execute Workflow node's time includes its sub-workflow.",
+    "note": "Real executions from the recorded run of scripts/chaos.mjs on n8n 3.4.4. Per-node times are n8n's own executionTime; an Execute Workflow node's time includes its sub-workflow. ack_ms is measured inside n8n (execution start to the Respond to Webhook node) over all 275 intake runs, the 266 deliveries plus 9 replays; the README's answer times (221 / 975 ms) are measured by the sender over the 266 deliveries.",
     "kit": {
       "runs": 275,
       "outcomes": {
@@ -10633,7 +10633,7 @@
       "status": "success",
       "started": "2026-12-07T01:48:38.704Z",
       "ms": 181,
-      "failed_workflow": "Example · Form to CRM (with the kit)",
+      "failed_workflow": "Example \u00b7 Form to CRM (with the kit)",
       "failed_node": "Stop: invariant failed",
       "kind": "invariant",
       "key": "evt:sub_10018",
@@ -10655,7 +10655,7 @@
       "status": "success",
       "started": "2026-12-07T01:49:01.439Z",
       "ms": 233,
-      "failed_workflow": "Example · Form to CRM (with the kit)",
+      "failed_workflow": "Example \u00b7 Form to CRM (with the kit)",
       "failed_node": "Upsert contact",
       "kind": "error",
       "key": "evt:sub_10013",
@@ -10677,7 +10677,7 @@
       "status": "success",
       "started": "2026-12-07T01:49:02.072Z",
       "ms": 64,
-      "failed_workflow": "Example · Form to CRM (with the kit)",
+      "failed_workflow": "Example \u00b7 Form to CRM (with the kit)",
       "failed_node": "Upsert contact",
       "kind": "error",
       "key": "evt:sub_10153",
@@ -10697,7 +10697,7 @@
       "status": "success",
       "started": "2026-12-07T01:49:03.260Z",
       "ms": 75,
-      "failed_workflow": "Example · Form to CRM (with the kit)",
+      "failed_workflow": "Example \u00b7 Form to CRM (with the kit)",
       "failed_node": "Stop: invariant failed",
       "kind": "invariant",
       "key": "evt:sub_10044",
@@ -10717,7 +10717,7 @@
       "status": "success",
       "started": "2026-12-07T01:49:03.643Z",
       "ms": 159,
-      "failed_workflow": "Example · Form to CRM (with the kit)",
+      "failed_workflow": "Example \u00b7 Form to CRM (with the kit)",
       "failed_node": "Upsert contact",
       "kind": "error",
       "key": "evt:sub_10070",
@@ -10737,7 +10737,7 @@
       "status": "success",
       "started": "2026-12-07T01:49:03.989Z",
       "ms": 103,
-      "failed_workflow": "Example · Form to CRM (with the kit)",
+      "failed_workflow": "Example \u00b7 Form to CRM (with the kit)",
       "failed_node": "Upsert contact",
       "kind": "error",
       "key": "evt:sub_10135",
@@ -10757,7 +10757,7 @@
       "status": "success",
       "started": "2026-12-07T01:49:05.552Z",
       "ms": 211,
-      "failed_workflow": "Example · Form to CRM (with the kit)",
+      "failed_workflow": "Example \u00b7 Form to CRM (with the kit)",
       "failed_node": "Upsert contact",
       "kind": "error",
       "key": "evt:sub_10086",
@@ -10777,7 +10777,7 @@
       "status": "success",
       "started": "2026-12-07T01:49:05.738Z",
       "ms": 70,
-      "failed_workflow": "Example · Form to CRM (with the kit)",
+      "failed_workflow": "Example \u00b7 Form to CRM (with the kit)",
       "failed_node": "Stop: invariant failed",
       "kind": "invariant",
       "key": "evt:sub_10017",
@@ -10797,7 +10797,7 @@
       "status": "success",
       "started": "2026-12-07T01:49:06.140Z",
       "ms": 71,
-      "failed_workflow": "Example · Form to CRM (with the kit)",
+      "failed_workflow": "Example \u00b7 Form to CRM (with the kit)",
       "failed_node": "Upsert contact",
       "kind": "error",
       "key": "evt:sub_10176",
@@ -10817,7 +10817,7 @@
       "status": "success",
       "started": "2026-12-07T01:49:06.333Z",
       "ms": 140,
-      "failed_workflow": "Example · Form to CRM (with the kit)",
+      "failed_workflow": "Example \u00b7 Form to CRM (with the kit)",
       "failed_node": "Upsert contact",
       "kind": "error",
       "key": "evt:sub_10092",
@@ -10837,7 +10837,7 @@
       "status": "success",
       "started": "2026-12-07T01:49:08.290Z",
       "ms": 188,
-      "failed_workflow": "Example · Form to CRM (with the kit)",
+      "failed_workflow": "Example \u00b7 Form to CRM (with the kit)",
       "failed_node": "Upsert contact",
       "kind": "error",
       "key": "evt:sub_10098",
@@ -10857,7 +10857,7 @@
       "status": "success",
       "started": "2026-12-07T01:49:26.116Z",
       "ms": 360,
-      "failed_workflow": "Example · Form to CRM (with the kit)",
+      "failed_workflow": "Example \u00b7 Form to CRM (with the kit)",
       "failed_node": "Stop: invariant failed",
       "kind": "invariant",
       "key": "sha256:727cbd9d116174b2f8d1f8278e9854a6dce4d02bfff3342082ab95148a93e575",
@@ -10877,7 +10877,7 @@
       "status": "success",
       "started": "2026-12-07T01:50:11.802Z",
       "ms": 74,
-      "failed_workflow": "Example · Form to CRM (with the kit)",
+      "failed_workflow": "Example \u00b7 Form to CRM (with the kit)",
       "failed_node": "Upsert contact",
       "kind": "error",
       "key": "evt:sub_10195",
@@ -10893,7 +10893,7 @@
       ]
     }
   ],
-  "Kit · Replay": [
+  "Kit \u00b7 Replay": [
     {
       "execution_id": "10777",
       "status": "success",
@@ -10911,7 +10911,7 @@
       ]
     }
   ],
-  "Kit · Daily digest": [
+  "Kit \u00b7 Daily digest": [
     {
       "execution_id": "10824",
       "status": "success",
@@ -10931,7 +10931,7 @@
       ]
     }
   ],
-  "Kit · Heartbeat monitor": [
+  "Kit \u00b7 Heartbeat monitor": [
     {
       "execution_id": "9825",
       "status": "success",

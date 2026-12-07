@@ -37,6 +37,11 @@ const tableIds = {};
 for (const [name, cols] of Object.entries(schema)) {
   const found = existing.find((t) => t.name === name);
   if (found && KEEP_DATA) {
+    // Keep the rows; add any column a newer version of the kit needs.
+    const have = new Set((await api('GET', `/projects/${project.id}/data-tables/${found.id}/columns`)).map((c) => c.name));
+    for (const col of cols.filter((c) => !have.has(c.name))) {
+      await api('POST', `/projects/${project.id}/data-tables/${found.id}/columns`, col);
+    }
     tableIds[name] = found.id;
     continue;
   }

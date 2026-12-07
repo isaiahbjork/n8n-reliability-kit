@@ -35,8 +35,10 @@ jobs:
         run: PROVISION_ARGS=--fast bash scripts/up.sh
       - name: Six parallel copies of one delivery, eight rounds
         run: npm run race
-      - name: Chaos run, 40 submissions
+      - name: Chaos run, 40 submissions (includes releasing a held registration)
         run: npm run test:e2e
+      - name: Re-provisioning with --production keeps workflow ids and rows
+        run: node scripts/check-production.mjs
       - name: n8n log on failure
         if: failure()
         run: docker logs relkit-n8n 2>&1 | tail -200

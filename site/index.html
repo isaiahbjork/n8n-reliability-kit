@@ -71,17 +71,18 @@ footer{margin-top:64px;color:var(--faint);font-size:13px;display:flex;justify-co
       <tr><td>Submissions lost</td><td class="n bad">29</td><td class="n good">0 <span class="note">(9 replayed)</span></td></tr>
       <tr><td>Deals with the wrong amount</td><td class="n bad">3</td><td class="n good">0 <span class="note">(4 held)</span></td></tr>
       <tr><td>Contacts showing older data</td><td class="n bad">14</td><td class="n good">0</td></tr>
+      <tr><td>Answered the webhook, median / p95</td><td class="n">49 / 254 ms</td><td class="n">221 / 975 ms</td></tr>
     </tbody>
   </table>
-  <p class="note">200 form submissions as 266 webhook deliveries (66 sent twice, 14 out of order), a CRM that fails 5% of calls and goes down for 12 seconds. A recorded run on n8n 3.4.4 in Docker; the CRM is a HubSpot-shaped stand-in and email goes to a local catcher.</p>
+  <p class="note">200 form submissions as 266 webhook deliveries (66 sent twice, 14 out of order), a CRM that fails 5% of calls and goes down for 12 seconds. A recorded run on n8n 3.4.4 in Docker; the CRM is a HubSpot-shaped stand-in and email goes to a local catcher. The typical build's duplicates need a CRM that accepts two contacts with one email, as Pipedrive and Close do; HubSpot rejects the second (409), so there they would be failed runs and lost submissions instead.</p>
 
   <h2>What's in the kit</h2>
   <div class="grid">
     <div class="card"><b>Idempotent intake</b><p>A key from the event id, an Idempotency-Key header or a payload hash. A repeat delivery gets 200 with the first result and stops.</p></div>
-    <div class="card"><b>Upsert contact</b><p>Match by email, then phone. An older event never overwrites a newer one. Only one of two simultaneous new deliveries creates.</p></div>
+    <div class="card"><b>Upsert contact</b><p>Match by email, then phone. An older form only fills fields that are still empty. Only one of two simultaneous new deliveries creates.</p></div>
     <div class="card"><b>Guarded call</b><p>Invariants in integer cents before anything is written; retries only what can succeed, with backoff and Retry-After.</p></div>
     <div class="card"><b>Dead letters and replay</b><p>The payload and key of every failed run, one email per node per 15 minutes, and a replay that can't double-create.</p></div>
-    <div class="card"><b>Heartbeat monitor</b><p>A switched-off workflow raises no error. Its missing heartbeat does: the alert came 24 s after the switch-off.</p></div>
+    <div class="card"><b>Heartbeat monitor</b><p>A switched-off workflow raises no error. Its missing heartbeat does: the alert came 24 s after the switch-off (20 s test cadence).</p></div>
     <div class="card"><b>Daily digest</b><p>Deliveries, duplicates blocked, retries, open dead letters, and Claude Haiku's two lines on the top failure.</p></div>
   </div>
 

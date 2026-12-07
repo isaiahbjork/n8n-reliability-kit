@@ -3,12 +3,12 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 
 import { deriveKey, canonicalJson } from '../lib/key.js';
-import { decideClaim } from '../lib/claim.js';
+import { decideClaim, findExpired } from '../lib/claim.js';
 import { normalizeEmail, normalizePhone, normalizeContact, planUpdate, pickMatch, createLockKey, phoneMatchAllowed } from '../lib/contact.js';
 import { callWithRetry, backoffDelay, retryAfterMs, isRetryable } from '../lib/retry.js';
 import { checkInvariants } from '../lib/invariant.js';
 import { findSilent, formatDuration } from '../lib/heartbeat.js';
-import { shapeDeadLetter, shouldAlert, alertEmail } from '../lib/deadletter.js';
+import { shapeDeadLetter, shouldAlert, alertEmail, stuckDeadLetter } from '../lib/deadletter.js';
 import { digestStats, digestEmail } from '../lib/digest.js';
 import { orderTotalCents, paymentChecks, toDealUpsert } from '../examples/registration.js';
 
@@ -280,4 +280,22 @@ test('digest: counts claims stuck in flight past the lease', () => {
     { scope: 'form', status: 'processing', received_at: '2026-12-07T09:59:00Z', createdAt: '2026-12-07T09:59:00Z' },
   ];
   assert.equal(digestStats({ keys, deadLetters: [], schedules: [], now }).stuck, 1);
+});
+
+test('stuck claims: past the lease, delivery claims become replayable dead letters; locks and finished ones do not', () => {
+  const now = Date.parse('2026-12-07T10:00:00Z');
+  const rows = [
+    { id: 1, scope: 'form', status: 'processing', key: 'evt:a', webhook: 'form-kit', payload: '{"a":1}', received_at: '2026-12-07T09:30:00Z', execution_id: '77' },
+    { id: 2, scope: 'lock', status: 'received', key: 'create:a@b.co', received_at: '2026-12-07T09:30:00Z' },
+    { id: 3, scope: 'form', status: 'processing', key: 'evt:b', received_at: '2026-12-07T09:58:00Z' },
+    { id: 4, scope: 'form', status: 'done', key: 'evt:c', received_at: '2026-12-07T08:00:00Z' },
+  ];
+  const stuck = findExpired(rows, now);
+  assert.deepEqual(stuck.map((r) => r.id), [1]);
+  const dl = stuckDeadLetter(stuck[0]);
+  assert.equal(dl.kind, 'stuck');
+  assert.equal(dl.replayable, true);
+  assert.equal(dl.claim_status, 'failed');
+  assert.equal(dl.workflow, 'Webhook form-kit');
+  assert.match(dl.error, /still processing after 10 minutes/);
 });
