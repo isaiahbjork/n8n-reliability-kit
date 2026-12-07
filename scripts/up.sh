@@ -40,6 +40,7 @@ docker run -d --name relkit-n8n --network relkit -p "$N8N_PORT:5678" \
   -e GENERIC_TIMEZONE=UTC -e TZ=UTC \
   -e WEBHOOK_URL="http://localhost:$N8N_PORT/" \
   -e N8N_BLOCK_ENV_ACCESS_IN_NODE=false \
+  -e DB_SQLITE_POOL_SIZE=3 \
   -e N8N_DIAGNOSTICS_ENABLED=false -e N8N_PERSONALIZATION_ENABLED=false \
   -e N8N_SECURE_COOKIE=false \
   -e NODE_FUNCTION_ALLOW_BUILTIN=crypto \

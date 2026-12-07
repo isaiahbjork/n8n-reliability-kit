@@ -126,6 +126,9 @@ const ifTrue = (name, leftValue, pos) =>
     pos,
   );
 
+// Set node in JSON mode: runs in n8n's main process, so it is cheaper than a Code node.
+const setJson = (name, jsonOutput, pos) => node(name, 'n8n-nodes-base.set', 3.4, { mode: 'raw', jsonOutput, options: {} }, pos);
+
 const callSub = (name, subName, pos) =>
   node(
     name,
@@ -179,6 +182,11 @@ function workflow(name, nodes, edges, settings = {}) {
   }
   return { name, nodes, connections, settings: { executionOrder: 'v1', saveManualExecutions: true, ...settings }, pinData: {}, meta: { templateCredsSetupCompleted: true } };
 }
+
+// Sub-workflows keep their failed runs but not their successful ones: the parent's execution
+// already shows each call's time and output, and a busy webhook would otherwise write five
+// execution records per delivery.
+const SUB_SETTINGS = { saveDataSuccessExecution: 'none', saveDataErrorExecution: 'all', callerPolicy: 'workflowsFromSameOwner' };
 
 // ------------------------------------------------------------------ names
 export const WF = {
@@ -262,11 +270,14 @@ return [{ json: {
       ),
       [4, 0],
     ),
-    ifTrue('Seen before?', '={{ $json.duplicate }}', [5, 0]),
-    dtUpdate('Mark duplicate', 'kit_keys', [['id', 'eq', "={{ $('Decide').first().json.claim_id }}"]], { status: 'duplicate' }, [6, -1]),
-    dtUpdate('Mark processing', 'kit_keys', [['id', 'eq', "={{ $('Decide').first().json.claim_id }}"]], { status: 'processing' }, [6, 1]),
-    code('Return duplicate', `return [{ json: $('Decide').first().json }];`, [7, -1]),
-    code('Return claim', `return [{ json: $('Decide').first().json }];`, [7, 1]),
+    dtUpdate(
+      'Record the decision',
+      'kit_keys',
+      [['id', 'eq', '={{ $json.claim_id }}']],
+      { status: "={{ $json.duplicate ? 'duplicate' : 'processing' }}" },
+      [5, 0],
+    ),
+    setJson('Return the decision', "={{ JSON.stringify($('Decide').first().json) }}", [6, 0]),
     sticky(
       `## Idempotent intake
 Call this first, right after the Webhook.
@@ -286,13 +297,10 @@ Returns \`duplicate: true\` with the first delivery's status and result, or \`du
     ['Derive key', 'Claim key'],
     ['Claim key', 'Read claims for this key'],
     ['Read claims for this key', 'Decide'],
-    ['Decide', 'Seen before?'],
-    ['Seen before?', 'Mark duplicate', 0],
-    ['Seen before?', 'Mark processing', 1],
-    ['Mark duplicate', 'Return duplicate'],
-    ['Mark processing', 'Return claim'],
+    ['Decide', 'Record the decision'],
+    ['Record the decision', 'Return the decision'],
   ];
-  return workflow(WF.intake, nodes, edges);
+  return workflow(WF.intake, nodes, edges, SUB_SETTINGS);
 }
 
 // ------------------------------------------------------------------ 2. upsert contact
@@ -452,7 +460,7 @@ Two deliveries for one **new** person can both miss in search, because CRM searc
     ['Read the winner again', 'Its contact id'],
     ['Its contact id', 'Update existing contact'],
   ];
-  return workflow(WF.upsert, nodes, edges);
+  return workflow(WF.upsert, nodes, edges, SUB_SETTINGS);
 }
 
 // ------------------------------------------------------------------ 3. guarded call
@@ -502,7 +510,7 @@ return [{ json: { label: d.label, status: res.status, body: res.body, attempts: 
     ['Checks pass?', 'Call with backoff', 0],
     ['Checks pass?', 'Stop: invariant failed', 1],
   ];
-  return workflow(WF.guarded, nodes, edges);
+  return workflow(WF.guarded, nodes, edges, SUB_SETTINGS);
 }
 
 // ------------------------------------------------------------------ 4. dead letter (error workflow)
@@ -523,7 +531,14 @@ return [{ json: shapeDeadLetter(t, claim) }];`,
       ),
       [2, 0],
     ),
-    dtUpdate('Mark delivery failed', 'kit_keys', [['execution_id', 'eq', ERR_ID]], { status: 'failed' }, [3, 0], { alwaysOutputData: true, executeOnce: true }),
+    dtUpdate(
+      'Fail or hold the claim',
+      'kit_keys',
+      [['execution_id', 'eq', ERR_ID]],
+      { status: "={{ $('Shape dead letter').first().json.claim_status }}" },
+      [3, 0],
+      { alwaysOutputData: true, executeOnce: true },
+    ),
     dtInsert(
       'Store dead letter',
       'kit_dead_letters',
@@ -579,8 +594,8 @@ At most one email per workflow and node every 15 minutes; the rest wait for the 
   const edges = [
     ['Error Trigger', 'Find the stored delivery'],
     ['Find the stored delivery', 'Shape dead letter'],
-    ['Shape dead letter', 'Mark delivery failed'],
-    ['Mark delivery failed', 'Store dead letter'],
+    ['Shape dead letter', 'Fail or hold the claim'],
+    ['Fail or hold the claim', 'Store dead letter'],
     ['Store dead letter', 'Recent alerts here'],
     ['Recent alerts here', 'One email per window'],
     ['One email per window', 'Alert email'],
@@ -691,7 +706,7 @@ Call this as the **last** node of every scheduled workflow, with \`{ workflow: $
       160,
     ),
   ];
-  return workflow(WF.heartbeat, nodes, [['When called by another workflow', 'Record success']]);
+  return workflow(WF.heartbeat, nodes, [['When called by another workflow', 'Record success']], SUB_SETTINGS);
 }
 
 // ------------------------------------------------------------------ 7. heartbeat monitor
@@ -875,19 +890,11 @@ function kitExample() {
   const SUB = "$('Webhook').first().json.body";
   const nodes = [
     node('Webhook', 'n8n-nodes-base.webhook', 2.1, { httpMethod: 'POST', path: 'form-kit', responseMode: 'responseNode', options: {} }, [0, 0], { webhookId: uuid() }),
-    code(
+    // The form sends submission_id; the older embed doesn't, so those are keyed by a hash of the
+    // payload without delivered_at, which changes on every retry.
+    setJson(
       'Intake input',
-      `
-return [{ json: {
-  body: $json.body,
-  headers: $json.headers,
-  webhook: 'form-kit',
-  execution_id: String($execution.id),
-  scope: 'form',
-  // The form sends submission_id; the older embed doesn't, so those are keyed by payload hash
-  // without delivered_at, which changes on every retry.
-  key: { eventIdPath: 'submission_id', ignore: ['delivered_at'] },
-} }];`,
+      "={{ JSON.stringify({ body: $json.body, headers: $json.headers, webhook: 'form-kit', execution_id: String($execution.id), scope: 'form', key: { eventIdPath: 'submission_id', ignore: ['delivered_at'] } }) }}",
       [1, 0],
     ),
     callSub('Idempotent intake', WF.intake, [2, 0]),

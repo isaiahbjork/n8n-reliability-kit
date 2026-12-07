@@ -21,14 +21,16 @@
     {
       "id": "a7f2aa03-03d3-41db-ae4b-60e54be4cf68",
       "name": "Intake input",
-      "type": "n8n-nodes-base.code",
-      "typeVersion": 2,
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
       "position": [
         280,
         0
       ],
       "parameters": {
-        "jsCode": "\nreturn [{ json: {\n  body: $json.body,\n  headers: $json.headers,\n  webhook: 'form-kit',\n  execution_id: String($execution.id),\n  scope: 'form',\n  // The form sends submission_id; the older embed doesn't, so those are keyed by payload hash\n  // without delivered_at, which changes on every retry.\n  key: { eventIdPath: 'submission_id', ignore: ['delivered_at'] },\n} }];"
+        "mode": "raw",
+        "jsonOutput": "={{ JSON.stringify({ body: $json.body, headers: $json.headers, webhook: 'form-kit', execution_id: String($execution.id), scope: 'form', key: { eventIdPath: 'submission_id', ignore: ['delivered_at'] } }) }}",
+        "options": {}
       }
     },
     {

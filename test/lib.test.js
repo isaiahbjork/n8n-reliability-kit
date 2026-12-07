@@ -179,6 +179,9 @@ test('dead letter: joins the error with the stored delivery; invariant failures 
   const held = shapeDeadLetter({ ...trig, execution: { ...trig.execution, error: { message: 'Invariant failed: amount_paid_cents: expected 1, got 2' } } }, claim);
   assert.equal(held.kind, 'invariant');
   assert.equal(held.replayable, false);
+  assert.equal(held.claim_status, 'held');
+  assert.equal(dl.claim_status, 'failed');
+  assert.equal(decideClaim([{ id: 1, status: 'held' }, { id: 2, status: 'received' }], 2).first.status, 'held');
   assert.match(alertEmail(held).subject, /stopped before changing anything/);
 });
 

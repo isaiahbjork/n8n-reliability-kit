@@ -49,7 +49,16 @@ export async function connect({ base = process.env.N8N_URL || `http://localhost:
   if (settings?.userManagement?.showSetupOnFirstLoad) {
     await api('POST', '/owner/setup', { email, firstName: 'Kit', lastName: 'Owner', password });
   }
-  await api('POST', '/login', { emailOrLdapLoginId: email, password });
+  // n8n rate-limits logins; wait it out instead of failing a long script at the start.
+  for (let i = 0; ; i++) {
+    try {
+      await api('POST', '/login', { emailOrLdapLoginId: email, password });
+      break;
+    } catch (e) {
+      if (!/-> 429/.test(e.message) || i >= 12) throw e;
+      await new Promise((r) => setTimeout(r, 10000));
+    }
+  }
   const projects = await api('GET', '/projects/my-projects');
   const project = projects.find((p) => p.type === 'personal');
   return { api, base, project, cookie: () => cookie };
@@ -79,11 +88,13 @@ export async function tables(n8n) {
 export async function rows(n8n, tableName) {
   const t = (await tables(n8n)).find((x) => x.name === tableName);
   if (!t) throw new Error(`no data table named ${tableName}`);
+  // The API returns at most 250 rows per page whatever `take` asks for, so page by `count`.
   const out = [];
-  for (let skip = 0; ; skip += 500) {
-    const page = await n8n.api('GET', `/projects/${n8n.project.id}/data-tables/${t.id}/rows?take=500&skip=${skip}`);
+  for (let skip = 0; ; ) {
+    const page = await n8n.api('GET', `/projects/${n8n.project.id}/data-tables/${t.id}/rows?take=250&skip=${skip}`);
     out.push(...page.data);
-    if (page.data.length < 500) break;
+    skip += page.data.length;
+    if (!page.data.length || skip >= page.count) break;
   }
   return out;
 }
