@@ -1,0 +1,19 @@
+{
+  "name": "n8n-reliability-kit",
+  "version": "1.0.0",
+  "description": "Importable n8n sub-workflows that stop duplicate records and silent failures: idempotent webhooks, upserts, guarded calls, a dead-letter queue with replay, and heartbeat alerts.",
+  "license": "MIT",
+  "type": "module",
+  "private": true,
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "build": "node scripts/build-workflows.mjs",
+    "up": "bash scripts/up.sh",
+    "down": "bash scripts/down.sh",
+    "provision": "node scripts/provision.mjs",
+    "chaos": "node scripts/chaos.mjs",
+    "test:e2e": "node scripts/chaos.mjs --submissions 40 --no-outage --assert",
+    "export": "node scripts/export-executions.mjs"
+  }
+}
