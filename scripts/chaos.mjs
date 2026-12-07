@@ -1,10 +1,10 @@
 // The chaos run: the same messy webhook traffic into the typical build and into the kit, then a
 // count of what each one left in its CRM.
 //
-//   node scripts/chaos.mjs                  200 submissions, the full run (about 3 minutes)
+//   node scripts/chaos.mjs                  200 submissions, the full run (about 2.5 minutes)
 //   node scripts/chaos.mjs --submissions 40 --no-outage --assert    the CI end-to-end test
 //
-// Needs the stack from `npm run up` provisioned with --fast (PROVISION_ARGS=--fast npm run up).
+// Needs the stack from `npm run up -- --fast`.
 //
 // What goes wrong on purpose (seeded, so every run sends the same traffic):
 // - 30% of submissions are delivered twice, 0.3 to 8 s apart (provider retries);
@@ -142,7 +142,8 @@ const j = async (url, opts = {}) => {
     return { status: r.status, body: t };
   }
 };
-const post = (url, body) => j(url, { method: 'POST', body: JSON.stringify(body ?? {}) });
+const post = (url, body, headers = {}) => j(url, { method: 'POST', body: JSON.stringify(body ?? {}), headers });
+const ADMIN = { 'X-Kit-Key': process.env.KIT_ADMIN_KEY || fs.readFileSync(path.join(root, '.run', 'admin-key'), 'utf8').trim() };
 const progress = (p) => post(`${STANDINS}/_progress`, p).catch(() => {});
 const log = (...a) => console.log(`[${((Date.now() - startedAt) / 1000).toFixed(1).padStart(5)}s]`, ...a);
 
@@ -221,6 +222,27 @@ if (OUTAGE) {
     }),
   );
 }
+// Live counters for the console while traffic is going out.
+let polling = false;
+let alertSeenAt = null;
+const ticker = setInterval(async () => {
+  if (polling) return;
+  polling = true;
+  try {
+    const c = await kitCounts();
+    const update = { dlq_open: c.dlqOpen, dlq_held: c.dlqHeld, replayed: c.replayed, duplicates_blocked: c.duplicatesBlocked, in_flight: c.inFlight };
+    if (!alertSeenAt) {
+      const list = (await j(`${MAILPIT}/api/v1/messages?limit=50`)).body.messages ?? [];
+      const m = list.find((x) => /hasn't run/.test(x.Subject));
+      if (m) update.silent_alert_at = alertSeenAt = m.Created;
+    }
+    await progress(update);
+  } catch {
+    // the next tick tries again
+  } finally {
+    polling = false;
+  }
+}, 2000);
 const sends = deliveries.map((d) =>
   sleep(d.at).then(async () => {
     const body = { ...d.s.sub, delivered_at: new Date().toISOString() };
@@ -241,6 +263,7 @@ const sends = deliveries.map((d) =>
   }),
 );
 await Promise.all([...sends, ...timers]);
+clearInterval(ticker);
 log(`all ${deliveries.length} deliveries sent to both flows`);
 await progress({ phase: 'settling', sent });
 const settled = await waitQuiet('after traffic');
@@ -261,14 +284,14 @@ if (silentAlert) {
 }
 
 await progress({ phase: 'replay' });
-const replay = await post(`${N8N}/webhook/kit-replay`, {});
+const replay = await post(`${N8N}/webhook/kit-replay`, {}, ADMIN);
 const replaySummary = Array.isArray(replay.body) ? replay.body[0] : replay.body;
 await progress({ replay_at: new Date().toISOString(), replay_count: replaySummary?.replayed ?? 0 });
 log(`replay: re-posted ${replaySummary?.replayed ?? 0} dead letters`);
 await sleep(2000);
 const afterReplay = await waitQuiet('after replay');
 await progress({ phase: 'digest' });
-const digest = await post(`${N8N}/webhook/kit-digest`, {});
+const digest = await post(`${N8N}/webhook/kit-digest`, {}, ADMIN);
 const digestBody = Array.isArray(digest.body) ? digest.body[0] : digest.body;
 await progress({ digest_at: new Date().toISOString(), dlq_open: afterReplay.dlqOpen, dlq_held: afterReplay.dlqHeld, replayed: afterReplay.replayed });
 log(`digest: ${digestBody?.subject ?? JSON.stringify(digest.body).slice(0, 200)}`);

@@ -13,6 +13,7 @@
       "parameters": {
         "httpMethod": "POST",
         "path": "kit-replay",
+        "authentication": "headerAuth",
         "responseMode": "lastNode",
         "responseData": "allEntries",
         "options": {}
@@ -43,11 +44,6 @@
               "keyName": "status",
               "condition": "eq",
               "keyValue": "open"
-            },
-            {
-              "keyName": "replayable",
-              "condition": "eq",
-              "keyValue": "={{ true }}"
             }
           ]
         },
@@ -68,7 +64,115 @@
         0
       ],
       "parameters": {
-        "jsCode": "\n// Body: { \"ids\": [12, 13] } replays those; {} replays every open, replayable dead letter.\nconst want = $('POST /webhook/kit-replay').first().json.body?.ids;\nconst rows = $input.all().map((i) => i.json).filter((r) => r.id !== undefined);\nconst pick = Array.isArray(want) && want.length ? rows.filter((r) => want.map(Number).includes(r.id)) : rows;\nreturn pick.map((r) => {\n  const headers = { ...JSON.parse(r.headers || '{}'), 'Idempotency-Key': r.key, 'X-Kit-Replay': String(r.id) };\n  return { json: { id: r.id, key: r.key, url: ($env.KIT_SELF_BASE || 'http://localhost:5678') + '/webhook/' + r.webhook, headers, payload: r.payload } };\n});"
+        "jsCode": "\n// {}                                      replays every open dead letter that can be replayed\n// { \"ids\": [12, 13] }                     replays those\n// { \"ids\": [14], \"release\": true }        releases a delivery held by a failed check and replays it\n// ... \"payload\": { ... }                  (one id only) sends a corrected record instead\nconst body = $('POST /webhook/kit-replay').first().json.body ?? {};\nconst ids = Array.isArray(body.ids) ? body.ids.map(Number) : [];\nconst release = body.release === true;\nif (release && ids.length !== 1) throw new Error('release one dead letter at a time: {\"ids\":[N],\"release\":true}');\nif (body.payload && ids.length !== 1) throw new Error('a corrected payload goes with exactly one id');\nconst rows = $input.all().map((i) => i.json).filter((r) => r.id !== undefined);\nconst pick = rows\n  .filter((r) => (ids.length ? ids.includes(r.id) : r.replayable))\n  .filter((r) => r.replayable || (release && r.kind === 'invariant'));\nreturn pick.map((r) => ({ json: {\n  id: r.id,\n  key: r.key,\n  release: release && r.kind === 'invariant',\n  url: ($env.KIT_SELF_BASE || 'http://localhost:5678') + '/webhook/' + r.webhook,\n  headers: { ...JSON.parse(r.headers || '{}'), 'Idempotency-Key': r.key, 'X-Kit-Replay': String(r.id) },\n  payload: body.payload ? JSON.stringify(body.payload) : r.payload,\n} }));"
+      }
+    },
+    {
+      "id": "1dc480d4-704d-4516-a4ee-a7e1146ec2b8",
+      "name": "Release a held claim?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        840,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "e1a2020d-cc3b-4026-a545-aa54d3a06d32",
+              "leftValue": "={{ $json.release }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "bd8d60a0-8108-4fdc-ab6a-fedbbae56634",
+      "name": "Release the held claim",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1120,
+        -160
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "kit_keys"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "key",
+              "condition": "eq",
+              "keyValue": "={{ $('Pick').first().json.key }}"
+            },
+            {
+              "keyName": "status",
+              "condition": "eq",
+              "keyValue": "held"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "status": "released"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "alwaysOutputData": true,
+      "executeOnce": true
+    },
+    {
+      "id": "a35928d7-2c09-4231-a8ca-40823b479cb3",
+      "name": "The picked dead letter",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1400,
+        -160
+      ],
+      "parameters": {
+        "mode": "raw",
+        "jsonOutput": "={{ JSON.stringify($('Pick').first().json) }}",
+        "options": {}
       }
     },
     {
@@ -77,7 +181,7 @@
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        840,
+        1680,
         0
       ],
       "parameters": {
@@ -100,12 +204,25 @@
       }
     },
     {
+      "id": "4cd02445-7be6-4683-a924-a83fe1a76ab5",
+      "name": "Results",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1960,
+        0
+      ],
+      "parameters": {
+        "jsCode": "\n// The HTTP node answers in the order it was given; a release run carries exactly one item.\nconst picked = $('Pick').all().filter((i) => !$('Pick').first().json.release || i.json.id === $('Pick').first().json.id);\nreturn $input.all().map((r, n) => ({ json: { id: picked[n].json.id, key: picked[n].json.key, status: r.json.statusCode, ok: r.json.statusCode >= 200 && r.json.statusCode < 300 } }));"
+      }
+    },
+    {
       "id": "10980c45-bce4-428b-a52e-a2b401cbdec5",
       "name": "Mark replayed",
       "type": "n8n-nodes-base.dataTable",
       "typeVersion": 1.1,
       "position": [
-        1120,
+        2240,
         0
       ],
       "parameters": {
@@ -122,15 +239,15 @@
             {
               "keyName": "id",
               "condition": "eq",
-              "keyValue": "={{ $('Pick').item.json.id }}"
+              "keyValue": "={{ $json.id }}"
             }
           ]
         },
         "columns": {
           "mappingMode": "defineBelow",
           "value": {
-            "status": "replayed",
-            "replay_note": "={{ 'HTTP ' + $json.statusCode + ' at ' + $now.toISO() }}"
+            "status": "={{ $json.ok ? 'replayed' : 'open' }}",
+            "replay_note": "={{ 'HTTP ' + $json.status + ' at ' + $now.toISO() }}"
           },
           "matchingColumns": [],
           "schema": [
@@ -167,11 +284,11 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        1400,
+        2520,
         0
       ],
       "parameters": {
-        "jsCode": "\nconst sent = $('Pick').all().map((i, n) => ({ id: i.json.id, key: i.json.key, status: $('Re-post with its original key').all()[n]?.json.statusCode }));\nreturn [{ json: { replayed: sent.length, sent } }];"
+        "jsCode": "\nconst sent = $('Results').all().map((i) => i.json);\nreturn [{ json: { replayed: sent.filter((s) => s.ok).length, still_open: sent.filter((s) => !s.ok).length, sent } }];"
       },
       "executeOnce": true
     },
@@ -185,9 +302,9 @@
         -220.00000000000003
       ],
       "parameters": {
-        "content": "## Replay\nRe-posts each stored payload to the webhook it first came in on, with its original key in `Idempotency-Key`. The intake treats the failed claim as dead, so the replay runs; if the first run did get through after all, the duplicate check stops it. A replay can't create a second record.",
+        "content": "## Replay\nRe-posts each stored payload to the webhook it first came in on, with its original key in `Idempotency-Key`. The intake treats the failed claim as dead, so the replay runs; if the first run did get through after all, the duplicate check stops it. A replay can't create a second record. Only a 2xx answer closes the dead letter.",
         "width": 700,
-        "height": 140,
+        "height": 150,
         "color": 7
       }
     }
@@ -219,6 +336,46 @@
       "main": [
         [
           {
+            "node": "Release a held claim?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Release a held claim?": {
+      "main": [
+        [
+          {
+            "node": "Release the held claim",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Re-post with its original key",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Release the held claim": {
+      "main": [
+        [
+          {
+            "node": "The picked dead letter",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "The picked dead letter": {
+      "main": [
+        [
+          {
             "node": "Re-post with its original key",
             "type": "main",
             "index": 0
@@ -227,6 +384,17 @@
       ]
     },
     "Re-post with its original key": {
+      "main": [
+        [
+          {
+            "node": "Results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Results": {
       "main": [
         [
           {

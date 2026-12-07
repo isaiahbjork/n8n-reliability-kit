@@ -258,7 +258,8 @@ return [{ json: {
         `
 const mine = $('Claim key').first().json;
 const rows = $input.all().map((i) => i.json).filter((r) => r.id !== undefined);
-const d = decideClaim(rows, mine.id);
+const leaseSeconds = Number($('When called by another workflow').first().json.key?.leaseSeconds) || 600;
+const d = decideClaim(rows, mine.id, { leaseSeconds });
 return [{ json: {
   key: mine.key,
   key_source: $('Derive key').first().json.key_source,
@@ -338,7 +339,10 @@ const search = async (prop, value) =>
 let match = null;
 let matched_by = null;
 if (c.email) { match = pickMatch(await search('email', c.email)); if (match) matched_by = 'email'; }
-if (!match && c.phone) { match = pickMatch(await search('phone', c.phone)); if (match) matched_by = 'phone'; }
+if (!match && c.phone) {
+  match = pickMatch((await search('phone', c.phone)).filter((r) => phoneMatchAllowed(r.properties, c)));
+  if (match) matched_by = 'phone';
+}
 return [{ json: { ...d, match, matched_by, retries: crm.retries } }];`,
       ),
       [2, 0],
@@ -419,8 +423,9 @@ return [{ json: { contact_id: id } }];`,
 ${CALLER}
 const c = $('Normalize').first().json.contact;
 const d = $input.first().json;
-let existing = d.match;
-if (!existing) existing = (await crm.call('GET', '/crm/v3/objects/contacts/' + encodeURIComponent(d.contact_id) + '?properties=' + [...FIELDS, 'kit_last_event_at'].join(','), undefined, 'read contact')).body;
+// Read the record itself: search results can lag behind recent updates.
+const id = d.match?.id ?? d.contact_id;
+const existing = (await crm.call('GET', '/crm/v3/objects/contacts/' + encodeURIComponent(id) + '?properties=' + [...FIELDS, 'kit_last_event_at'].join(','), undefined, 'read contact')).body;
 const { patch, stale } = planUpdate(existing.properties ?? {}, c);
 if (Object.keys(patch).length) await crm.call('PATCH', '/crm/v3/objects/contacts/' + encodeURIComponent(existing.id), { properties: patch }, 'update contact');
 const prior = $('Find by email, then phone').first().json.retries;
@@ -491,6 +496,8 @@ if (!d.request) return [{ json: { label: d.label, checked: d.checks?.length ?? 0
 const r = d.request;
 const caller = makeCaller(this.helpers, { token: r.auth_env ? $env[r.auth_env] : '', retry: d.retry ?? {} });
 const res = await caller.call(r.method || 'POST', r.url, r.body, d.label);
+// HubSpot's batch endpoints answer 207 when some inputs failed; that is a failure here.
+if (res.status === 207 || res.body?.errors?.length) throw new Error(d.label + ' partly failed: ' + JSON.stringify(res.body?.errors ?? res.body).slice(0, 300));
 return [{ json: { label: d.label, status: res.status, body: res.body, attempts: res.attempts, retries: res.attempts - 1, waited_ms: res.waited_ms } }];`,
       ),
       [3, -0.5],
@@ -534,7 +541,10 @@ return [{ json: shapeDeadLetter(t, claim) }];`,
     dtUpdate(
       'Fail or hold the claim',
       'kit_keys',
-      [['execution_id', 'eq', ERR_ID]],
+      [
+        ['execution_id', 'eq', ERR_ID],
+        ['status', 'neq', 'done'],
+      ],
       { status: "={{ $('Shape dead letter').first().json.claim_status }}" },
       [3, 0],
       { alwaysOutputData: true, executeOnce: true },
@@ -573,7 +583,7 @@ const dl = $('Store dead letter').first().json;
 const recent = $input.all().map((i) => i.json).filter((r) => r.id !== undefined);
 if (!shouldAlert(recent, dl)) return [];
 const replayUrl = ($env.KIT_PUBLIC_BASE || 'http://localhost:5678') + '/webhook/kit-replay';
-return [{ json: { id: dl.id, ...alertEmail(dl, { n8nBase: $env.KIT_PUBLIC_BASE || '', replayUrl }) } }];`,
+return [{ json: { id: dl.id, ...alertEmail(dl, { n8nBase: $env.KIT_PUBLIC_BASE || '', replayUrl, keyHeader: 'X-Kit-Key' }) } }];`,
       ),
       [6, 0],
     ),
@@ -611,32 +621,50 @@ function replay() {
       'POST /webhook/kit-replay',
       'n8n-nodes-base.webhook',
       2.1,
-      { httpMethod: 'POST', path: 'kit-replay', responseMode: 'lastNode', responseData: 'allEntries', options: {} },
+      { httpMethod: 'POST', path: 'kit-replay', authentication: 'headerAuth', responseMode: 'lastNode', responseData: 'allEntries', options: {} },
       [0, 0],
       { webhookId: uuid() },
     ),
-    dtGet(
-      'Open dead letters',
-      'kit_dead_letters',
-      [
-        ['status', 'eq', 'open'],
-        ['replayable', 'eq', '={{ true }}'],
-      ],
-      [1, 0],
-    ),
+    dtGet('Open dead letters', 'kit_dead_letters', [['status', 'eq', 'open']], [1, 0]),
     code(
       'Pick',
       `
-// Body: { "ids": [12, 13] } replays those; {} replays every open, replayable dead letter.
-const want = $('POST /webhook/kit-replay').first().json.body?.ids;
+// {}                                      replays every open dead letter that can be replayed
+// { "ids": [12, 13] }                     replays those
+// { "ids": [14], "release": true }        releases a delivery held by a failed check and replays it
+// ... "payload": { ... }                  (one id only) sends a corrected record instead
+const body = $('POST /webhook/kit-replay').first().json.body ?? {};
+const ids = Array.isArray(body.ids) ? body.ids.map(Number) : [];
+const release = body.release === true;
+if (release && ids.length !== 1) throw new Error('release one dead letter at a time: {"ids":[N],"release":true}');
+if (body.payload && ids.length !== 1) throw new Error('a corrected payload goes with exactly one id');
 const rows = $input.all().map((i) => i.json).filter((r) => r.id !== undefined);
-const pick = Array.isArray(want) && want.length ? rows.filter((r) => want.map(Number).includes(r.id)) : rows;
-return pick.map((r) => {
-  const headers = { ...JSON.parse(r.headers || '{}'), 'Idempotency-Key': r.key, 'X-Kit-Replay': String(r.id) };
-  return { json: { id: r.id, key: r.key, url: ($env.KIT_SELF_BASE || 'http://localhost:5678') + '/webhook/' + r.webhook, headers, payload: r.payload } };
-});`,
+const pick = rows
+  .filter((r) => (ids.length ? ids.includes(r.id) : r.replayable))
+  .filter((r) => r.replayable || (release && r.kind === 'invariant'));
+return pick.map((r) => ({ json: {
+  id: r.id,
+  key: r.key,
+  release: release && r.kind === 'invariant',
+  url: ($env.KIT_SELF_BASE || 'http://localhost:5678') + '/webhook/' + r.webhook,
+  headers: { ...JSON.parse(r.headers || '{}'), 'Idempotency-Key': r.key, 'X-Kit-Replay': String(r.id) },
+  payload: body.payload ? JSON.stringify(body.payload) : r.payload,
+} }));`,
       [2, 0],
     ),
+    ifTrue('Release a held claim?', '={{ $json.release }}', [3, 0]),
+    dtUpdate(
+      'Release the held claim',
+      'kit_keys',
+      [
+        ['key', 'eq', "={{ $('Pick').first().json.key }}"],
+        ['status', 'eq', 'held'],
+      ],
+      { status: 'released' },
+      [4, -0.8],
+      { alwaysOutputData: true, executeOnce: true },
+    ),
+    setJson('The picked dead letter', "={{ JSON.stringify($('Pick').first().json) }}", [5, -0.8]),
     node(
       'Re-post with its original key',
       'n8n-nodes-base.httpRequest',
@@ -652,36 +680,49 @@ return pick.map((r) => {
         jsonBody: '={{ $json.payload }}',
         options: { response: { response: { fullResponse: true, neverError: true } } },
       },
-      [3, 0],
+      [6, 0],
+    ),
+    code(
+      'Results',
+      `
+// The HTTP node answers in the order it was given; a release run carries exactly one item.
+const picked = $('Pick').all().filter((i) => !$('Pick').first().json.release || i.json.id === $('Pick').first().json.id);
+return $input.all().map((r, n) => ({ json: { id: picked[n].json.id, key: picked[n].json.key, status: r.json.statusCode, ok: r.json.statusCode >= 200 && r.json.statusCode < 300 } }));`,
+      [7, 0],
     ),
     dtUpdate(
       'Mark replayed',
       'kit_dead_letters',
-      [['id', 'eq', "={{ $('Pick').item.json.id }}"]],
-      { status: 'replayed', replay_note: "={{ 'HTTP ' + $json.statusCode + ' at ' + $now.toISO() }}" },
-      [4, 0],
+      [['id', 'eq', '={{ $json.id }}']],
+      { status: "={{ $json.ok ? 'replayed' : 'open' }}", replay_note: "={{ 'HTTP ' + $json.status + ' at ' + $now.toISO() }}" },
+      [8, 0],
     ),
     code(
       'Summary',
       `
-const sent = $('Pick').all().map((i, n) => ({ id: i.json.id, key: i.json.key, status: $('Re-post with its original key').all()[n]?.json.statusCode }));
-return [{ json: { replayed: sent.length, sent } }];`,
-      [5, 0],
+const sent = $('Results').all().map((i) => i.json);
+return [{ json: { replayed: sent.filter((s) => s.ok).length, still_open: sent.filter((s) => !s.ok).length, sent } }];`,
+      [9, 0],
       { executeOnce: true },
     ),
     sticky(
       `## Replay
-Re-posts each stored payload to the webhook it first came in on, with its original key in \`Idempotency-Key\`. The intake treats the failed claim as dead, so the replay runs; if the first run did get through after all, the duplicate check stops it. A replay can't create a second record.`,
+Re-posts each stored payload to the webhook it first came in on, with its original key in \`Idempotency-Key\`. The intake treats the failed claim as dead, so the replay runs; if the first run did get through after all, the duplicate check stops it. A replay can't create a second record. Only a 2xx answer closes the dead letter.`,
       [0.6, -1.1],
       700,
-      140,
+      150,
     ),
   ];
   const edges = [
     ['POST /webhook/kit-replay', 'Open dead letters'],
     ['Open dead letters', 'Pick'],
-    ['Pick', 'Re-post with its original key'],
-    ['Re-post with its original key', 'Mark replayed'],
+    ['Pick', 'Release a held claim?'],
+    ['Release a held claim?', 'Release the held claim', 0],
+    ['Release a held claim?', 'Re-post with its original key', 1],
+    ['Release the held claim', 'The picked dead letter'],
+    ['The picked dead letter', 'Re-post with its original key'],
+    ['Re-post with its original key', 'Results'],
+    ['Results', 'Mark replayed'],
     ['Mark replayed', 'Summary'],
   ];
   return workflow(WF.replay, nodes, edges);
@@ -752,7 +793,7 @@ function digest() {
       'POST /webhook/kit-digest',
       'n8n-nodes-base.webhook',
       2.1,
-      { httpMethod: 'POST', path: 'kit-digest', responseMode: 'lastNode', options: {} },
+      { httpMethod: 'POST', path: 'kit-digest', authentication: 'headerAuth', responseMode: 'lastNode', options: {} },
       [0, 0.5],
       { webhookId: uuid() },
     ),

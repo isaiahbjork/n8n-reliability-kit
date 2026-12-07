@@ -1,20 +1,34 @@
-// Loads the kit into a running n8n: owner account (first run only), the three Data Tables, an SMTP
-// credential for the local mail catcher, every workflow in workflows/, the sub-workflow ids, the
-// error workflow, and activation.
+// Loads the kit into a running n8n.
 //
-//   node scripts/provision.mjs            production schedules (nightly sync 02:00, monitor every 15 min)
-//   node scripts/provision.mjs --fast     the chaos run's schedules (sync every 20 s, monitor every 10 s)
+//   node scripts/provision.mjs                 local stack: owner account (first run), empty tables,
+//                                              SMTP to the Mailpit container, every workflow incl. examples
+//   node scripts/provision.mjs --fast          same, with the chaos run's schedules (sync every 20 s,
+//                                              monitor every 10 s)
+//   node scripts/provision.mjs --production --smtp-credential "Postmark SMTP"
+//                                              your own n8n: creates missing tables and keeps their rows,
+//                                              updates the Kit workflows in place (same ids, so error-workflow
+//                                              settings elsewhere keep working), imports no examples
 //
-// Re-runnable: it replaces earlier copies of the kit's workflows and empties its tables.
+// N8N_URL, N8N_OWNER_EMAIL and N8N_OWNER_PASSWORD say where and as whom. The replay and digest
+// webhooks require an X-Kit-Key header: KIT_ADMIN_KEY if set, otherwise a random key saved in
+// .run/admin-key (local only, git-ignored).
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { connect, root, tables } from './lib-n8n.mjs';
 
-const FAST = process.argv.includes('--fast');
-const KEEP_DATA = process.argv.includes('--keep-data');
+const args = process.argv.slice(2);
+const FAST = args.includes('--fast');
+const PRODUCTION = args.includes('--production');
+const KEEP_DATA = PRODUCTION || args.includes('--keep-data');
+const smtpName = args.includes('--smtp-credential') ? args[args.indexOf('--smtp-credential') + 1] : null;
+if (PRODUCTION && !smtpName) throw new Error('--production needs --smtp-credential "<name of an SMTP credential in your n8n>"');
+if (PRODUCTION && FAST) throw new Error('--fast is for the local chaos run, not --production');
+
 const n8n = await connect();
 const { api, project } = n8n;
 const load = (f) => JSON.parse(fs.readFileSync(path.join(root, 'workflows', f), 'utf8'));
+fs.mkdirSync(path.join(root, '.run'), { recursive: true });
 
 // ---- data tables
 const schema = load('tables.json');
@@ -31,25 +45,33 @@ for (const [name, cols] of Object.entries(schema)) {
   tableIds[name] = t.id;
 }
 
-// ---- SMTP credential pointing at the Mailpit container
+// ---- credentials
 const creds = await api('GET', '/credentials');
-const smtp =
-  creds.find((c) => c.name === 'Mailpit SMTP (local)') ??
-  (await api('POST', '/credentials', {
-    name: 'Mailpit SMTP (local)',
-    type: 'smtp',
-    data: { user: '', password: '', host: process.env.SMTP_HOST || 'relkit-mailpit', port: 1025, secure: false, disableStartTls: true },
-  }));
+let smtp;
+if (smtpName) {
+  smtp = creds.find((c) => c.name === smtpName && c.type === 'smtp');
+  if (!smtp) throw new Error(`no SMTP credential named "${smtpName}" in this n8n`);
+} else {
+  smtp =
+    creds.find((c) => c.name === 'Mailpit SMTP (local)') ??
+    (await api('POST', '/credentials', {
+      name: 'Mailpit SMTP (local)',
+      type: 'smtp',
+      data: { user: '', password: '', host: process.env.SMTP_HOST || 'relkit-mailpit', port: 1025, secure: false, disableStartTls: true },
+    }));
+}
+const keyFile = path.join(root, '.run', 'admin-key');
+const adminKey =
+  process.env.KIT_ADMIN_KEY ||
+  (fs.existsSync(keyFile) ? fs.readFileSync(keyFile, 'utf8').trim() : crypto.randomBytes(24).toString('hex'));
+if (!process.env.KIT_ADMIN_KEY) fs.writeFileSync(keyFile, adminKey + '\n', { mode: 0o600 });
+const adminCredData = { name: 'X-Kit-Key', value: adminKey };
+let adminCred = creds.find((c) => c.name === 'Kit admin key (X-Kit-Key)');
+if (adminCred) await api('PATCH', `/credentials/${adminCred.id}`, { name: adminCred.name, type: 'httpHeaderAuth', data: adminCredData });
+else adminCred = await api('POST', '/credentials', { name: 'Kit admin key (X-Kit-Key)', type: 'httpHeaderAuth', data: adminCredData });
 
 // ---- workflows
-for (const w of await api('GET', '/workflows')) {
-  if (!/^(Kit|Example) · /.test(w.name)) continue;
-  if (w.active) await api('POST', `/workflows/${w.id}/deactivate`, {}).catch(() => {});
-  await api('POST', `/workflows/${w.id}/archive`, {}).catch(() => {});
-  await api('DELETE', `/workflows/${w.id}`).catch(() => {});
-}
-
-const order = [
+const KIT = [
   'kit-idempotent-intake.json',
   'kit-upsert-contact.json',
   'kit-guarded-call.json',
@@ -58,16 +80,28 @@ const order = [
   'kit-replay.json',
   'kit-heartbeat-monitor.json',
   'kit-daily-digest.json',
-  'example-form-to-crm-typical.json',
-  'example-form-to-crm-kit.json',
-  'example-nightly-sync.json',
 ];
+const EXAMPLES = ['example-form-to-crm-typical.json', 'example-form-to-crm-kit.json', 'example-nightly-sync.json'];
+const order = PRODUCTION ? KIT : [...KIT, ...EXAMPLES];
+const current = await api('GET', '/workflows');
+if (!PRODUCTION) {
+  for (const w of current) {
+    if (!/^(Kit|Example) · /.test(w.name)) continue;
+    if (w.active) await api('POST', `/workflows/${w.id}/deactivate`, {}).catch(() => {});
+    await api('POST', `/workflows/${w.id}/archive`, {}).catch(() => {});
+    await api('DELETE', `/workflows/${w.id}`).catch(() => {});
+  }
+}
+
 const ids = {};
-const created = {};
+const saved = {};
 for (const f of order) {
   const wf = load(f);
   for (const n of wf.nodes) {
     if (n.type === 'n8n-nodes-base.emailSend') n.credentials = { smtp: { id: smtp.id, name: smtp.name } };
+    if (n.type === 'n8n-nodes-base.webhook' && n.parameters.authentication === 'headerAuth') {
+      n.credentials = { httpHeaderAuth: { id: adminCred.id, name: adminCred.name } };
+    }
     if (n.type === 'n8n-nodes-base.executeWorkflow') {
       const target = n.parameters.workflowId.cachedResultName;
       if (!ids[target]) throw new Error(`${wf.name}: sub-workflow "${target}" must be imported before it`);
@@ -83,35 +117,35 @@ for (const f of order) {
   if (isTop && wf.name !== 'Example · Form to CRM (typical build)' && ids['Kit · Dead letter']) {
     wf.settings.errorWorkflow = ids['Kit · Dead letter'];
   }
-  const c = await api('POST', '/workflows', wf);
-  ids[wf.name] = c.id;
-  created[wf.name] = c;
+  const prior = PRODUCTION ? current.find((w) => w.name === wf.name) : null;
+  if (prior) {
+    const full = await api('GET', `/workflows/${prior.id}`);
+    saved[wf.name] = await api('PATCH', `/workflows/${prior.id}`, { name: wf.name, nodes: wf.nodes, connections: wf.connections, settings: wf.settings, versionId: full.versionId });
+  } else {
+    saved[wf.name] = await api('POST', '/workflows', wf);
+  }
+  ids[wf.name] = saved[wf.name].id;
 }
 
-// ---- schedule registry: the nightly sync is expected once a day (every 20 s in --fast)
+// ---- schedule registry for the example nightly sync (once a day; every 20 s with --fast)
 const now = new Date().toISOString();
-const scheduleRows = await api('GET', `/projects/${project.id}/data-tables/${tableIds.kit_schedules}/rows?take=10`);
-if (!scheduleRows.data.some((r) => r.workflow === 'Example · Nightly CRM sync')) await api('POST', `/projects/${project.id}/data-tables/${tableIds.kit_schedules}/insert`, {
-  data: [
-    {
-      workflow: 'Example · Nightly CRM sync',
-      cadence_seconds: FAST ? 20 : 86400,
-      grace_seconds: FAST ? 10 : 1800,
-      watch_since: now,
-      enabled: true,
-    },
-  ],
-  returnType: 'count',
-});
-
-// ---- publish everything, sub-workflows first: n8n 3 only runs published sub-workflows
-for (const name of Object.keys(created)) {
-  const w = created[name];
-  await api('POST', `/workflows/${w.id}/activate`, { versionId: w.versionId });
+if (!PRODUCTION) {
+  const rows = await api('GET', `/projects/${project.id}/data-tables/${tableIds.kit_schedules}/rows?take=10`);
+  if (!rows.data.some((r) => r.workflow === 'Example · Nightly CRM sync')) {
+    await api('POST', `/projects/${project.id}/data-tables/${tableIds.kit_schedules}/insert`, {
+      data: [{ workflow: 'Example · Nightly CRM sync', cadence_seconds: FAST ? 20 : 86400, grace_seconds: FAST ? 10 : 1800, watch_since: now, enabled: true }],
+      returnType: 'count',
+    });
+  }
 }
 
-const out = { base: n8n.base, fast: FAST, workflows: ids, tables: tableIds, project: project.id, provisioned_at: now };
-fs.mkdirSync(path.join(root, '.run'), { recursive: true });
+// ---- publish, sub-workflows first: n8n 3 only runs published sub-workflows
+for (const name of Object.keys(saved)) {
+  await api('POST', `/workflows/${saved[name].id}/activate`, { versionId: saved[name].versionId });
+}
+
+const out = { base: n8n.base, fast: FAST, production: PRODUCTION, workflows: ids, tables: tableIds, project: project.id, provisioned_at: now };
 fs.writeFileSync(path.join(root, '.run', 'provisioned.json'), JSON.stringify(out, null, 2));
-console.log(`provisioned ${Object.keys(ids).length} workflows and ${Object.keys(tableIds).length} tables${FAST ? ' (fast schedules)' : ''}`);
-console.log(`editor: ${n8n.base}/workflow/${ids['Example · Form to CRM (with the kit)']}`);
+console.log(`provisioned ${Object.keys(ids).length} workflows and ${Object.keys(tableIds).length} tables${FAST ? ' (fast schedules)' : ''}${PRODUCTION ? ' (production: data kept, no examples)' : ''}`);
+if (!process.env.KIT_ADMIN_KEY) console.log('replay and digest webhooks need header X-Kit-Key (the key is in .run/admin-key)');
+if (!PRODUCTION) console.log(`editor: ${n8n.base}/workflow/${ids['Example · Form to CRM (with the kit)']}`);

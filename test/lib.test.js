@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 
 import { deriveKey, canonicalJson } from '../lib/key.js';
 import { decideClaim } from '../lib/claim.js';
-import { normalizeEmail, normalizePhone, normalizeContact, planUpdate, pickMatch, createLockKey } from '../lib/contact.js';
+import { normalizeEmail, normalizePhone, normalizeContact, planUpdate, pickMatch, createLockKey, phoneMatchAllowed } from '../lib/contact.js';
 import { callWithRetry, backoffDelay, retryAfterMs, isRetryable } from '../lib/retry.js';
 import { checkInvariants } from '../lib/invariant.js';
 import { findSilent, formatDuration } from '../lib/heartbeat.js';
@@ -237,4 +237,47 @@ test('http: calls go through the retry loop with the token from the environment'
   assert.equal(seen[0].url, 'http://crm.local/crm/v3/objects/contacts');
   assert.equal(seen[0].headers.Authorization, 'Bearer t0k');
   await assert.rejects(makeCaller(helpers).call('GET', '/x', null, 'read'), /no base URL/);
+});
+
+test('claim: a claim left in flight past its lease stops blocking the key', () => {
+  const now = Date.parse('2026-12-07T10:00:00Z');
+  const rows = [
+    { id: 1, status: 'processing', received_at: '2026-12-07T09:40:00Z' },
+    { id: 2, status: 'received', received_at: '2026-12-07T10:00:00Z' },
+  ];
+  assert.equal(decideClaim(rows, 2, { now }).won, true);
+  assert.equal(decideClaim(rows, 2, { now, leaseSeconds: 3600 }).won, false);
+  const finished = [{ id: 1, status: 'done', received_at: '2026-12-07T09:00:00Z' }, rows[1]];
+  assert.equal(decideClaim(finished, 2, { now }).won, false, 'a finished claim never expires');
+  const released = [{ id: 1, status: 'released' }, rows[1]];
+  assert.equal(decideClaim(released, 2, { now }).won, true);
+});
+
+test('contact: a shared phone does not merge two people with different emails', () => {
+  const c = normalizeContact({ email: 'b@office.co', phone: '415 555 0100' });
+  assert.equal(phoneMatchAllowed({ email: 'a@office.co', phone: '+14155550100' }, c), false);
+  assert.equal(phoneMatchAllowed({ email: '', phone: '+14155550100' }, c), true);
+  assert.equal(phoneMatchAllowed({ email: 'B@Office.co' }, c), true);
+  assert.equal(phoneMatchAllowed({ email: 'a@office.co' }, normalizeContact({ phone: '415 555 0100' })), true);
+});
+
+test('contact: names typed in mixed case keep their casing', () => {
+  assert.equal(normalizeContact({ email: 'a@b.co', last_name: 'McDonald' }).lastname, 'McDonald');
+  assert.equal(normalizeContact({ email: 'a@b.co', last_name: 'MCDONALD' }).lastname, 'Mcdonald');
+  assert.equal(normalizeContact({ email: 'a@b.co', first_name: 'anne-marie' }).firstname, 'Anne-Marie');
+});
+
+test('dead letter: drops the line number n8n appends to Code node errors', () => {
+  const dl = shapeDeadLetter({ execution: { id: 1, error: { message: 'search contacts by email failed after 5 attempts: HTTP 503 [line 61]' } }, workflow: { name: 'F' } }, null);
+  assert.equal(dl.error, 'search contacts by email failed after 5 attempts: HTTP 503');
+  assert.match(alertEmail({ ...dl, kind: 'invariant', id: 7 }, { replayUrl: 'http://n8n/webhook/kit-replay' }).text, /"ids":\[7\],"release":true/);
+});
+
+test('digest: counts claims stuck in flight past the lease', () => {
+  const now = Date.parse('2026-12-07T10:00:00Z');
+  const keys = [
+    { scope: 'form', status: 'processing', received_at: '2026-12-07T09:30:00Z', createdAt: '2026-12-07T09:30:00Z' },
+    { scope: 'form', status: 'processing', received_at: '2026-12-07T09:59:00Z', createdAt: '2026-12-07T09:59:00Z' },
+  ];
+  assert.equal(digestStats({ keys, deadLetters: [], schedules: [], now }).stuck, 1);
 });
